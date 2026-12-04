@@ -156,13 +156,24 @@ pub fn extract_first_pem_cert_der(pem_text: &str) -> AppResult<Vec<u8>> {
         .map_err(|e| AppError::Sunshine(format!("解码 Sunshine 证书 PEM 失败: {e}")))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SunshineClient {
     base_url: String,
     username: String,
     password: String,
     client: Client,
     pub cert_fingerprint: String,
+}
+
+impl std::fmt::Debug for SunshineClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SunshineClient")
+            .field("base_url", &self.base_url)
+            .field("username", &self.username)
+            .field("password", &"<REDACTED>")
+            .field("cert_fingerprint", &self.cert_fingerprint)
+            .finish()
+    }
 }
 
 impl SunshineClient {
@@ -434,5 +445,19 @@ mod tests {
         assert!(verifier
             .verify_server_cert(&cert_a, &[], &remote, &[], now)
             .is_err());
+    }
+
+    #[test]
+    fn sunshine_client_debug_redacts_password() {
+        let client = SunshineClient {
+            base_url: SUNSHINE_LOOPBACK_URL.to_string(),
+            username: "rhinelink".to_string(),
+            password: "TopSecretSunshinePassword99!".to_string(),
+            client: Client::new(),
+            cert_fingerprint: "abcd".to_string(),
+        };
+        let dbg = format!("{client:?}");
+        assert!(!dbg.contains("TopSecretSunshinePassword99!"));
+        assert!(dbg.contains("<REDACTED>"));
     }
 }

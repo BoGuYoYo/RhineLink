@@ -73,20 +73,41 @@ pub fn is_tailscale_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// 并发探测对端是否运行了 RhineLink Host Agent (:47100/v1/hello)
+/// 并发探测对端是否运行了 RhineLink Host Agent：
+/// 若提供本机 Ed25519 身份，优先调用签名 `/v1/hello-authed` 获取已验证主机状态；
+/// 未互信（401）时回退至公开最小化的 `/v1/hello`。
 pub async fn probe_agent(
     ip: &str,
     port: u16,
-    client_key_id: Option<&str>,
+    identity: Option<&crate::agent::auth::DeviceIdentity>,
 ) -> Option<AgentHelloInfo> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(800))
         .build()
         .ok()?;
-    let mut url = format!("http://{ip}:{port}/v1/hello");
-    if let Some(kid) = client_key_id {
-        url.push_str(&format!("?key_id={kid}"));
+
+    if let Some(id) = identity {
+        let path = "/v1/hello-authed";
+        let empty = std::collections::BTreeMap::new();
+        let h = id.sign_request("GET", path, &empty, &[]);
+        if let Ok(resp) = client
+            .get(format!("http://{ip}:{port}{path}"))
+            .header("X-RL-Key", h.key_id)
+            .header("X-RL-Ts", h.ts.to_string())
+            .header("X-RL-Nonce", h.nonce)
+            .header("X-RL-Sig", h.sig)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(info) = resp.json::<AgentHelloInfo>().await {
+                    return Some(info);
+                }
+            }
+        }
     }
+
+    let url = format!("http://{ip}:{port}/v1/hello");
     let resp = client.get(&url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;

@@ -1,7 +1,38 @@
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+
+/// 校验 sunshine.conf 的键名（仅允许字母/数字/下划线/短横线）
+pub fn validate_conf_key(key: &str) -> AppResult<()> {
+    if key.is_empty()
+        || key.len() > 64
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(AppError::InvalidInput(format!(
+            "非法的 sunshine.conf 配置键名: {key:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// 校验 sunshine.conf 的键值（严禁换行、回车、空字符及任意控制字符，防止配置行注入）
+pub fn validate_conf_value(val: &str) -> AppResult<()> {
+    if val.len() > 512 {
+        return Err(AppError::InvalidInput("sunshine.conf 配置值长度超出 512 字符上限".to_string()));
+    }
+    if val
+        .chars()
+        .any(|c| c == '\n' || c == '\r' || c == '\0' || c.is_control())
+    {
+        return Err(AppError::InvalidInput(
+            "sunshine.conf 配置值包含非法换行或控制字符，已拒绝写入".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 /// 解析 sunshine.conf 为 key -> value 映射（忽略空行与 `#` 注释）
 pub fn parse_sunshine_conf(content: &str) -> BTreeMap<String, String> {
@@ -18,8 +49,16 @@ pub fn parse_sunshine_conf(content: &str) -> BTreeMap<String, String> {
     map
 }
 
-/// 保留原文件注释和未知配置项，仅更新/追加指定键
-pub fn merge_sunshine_conf(existing: &str, updates: &BTreeMap<String, String>) -> String {
+/// 保留原文件注释和未知配置项，安全校验所有更新键值后合并输出
+pub fn merge_sunshine_conf(
+    existing: &str,
+    updates: &BTreeMap<String, String>,
+) -> AppResult<String> {
+    for (k, v) in updates {
+        validate_conf_key(k)?;
+        validate_conf_value(v)?;
+    }
+
     let mut seen = std::collections::HashSet::new();
     let mut out_lines: Vec<String> = Vec::new();
 
@@ -48,7 +87,7 @@ pub fn merge_sunshine_conf(existing: &str, updates: &BTreeMap<String, String>) -
     if !result.ends_with('\n') {
         result.push('\n');
     }
-    result
+    Ok(result)
 }
 
 pub fn read_sunshine_conf(conf_path: &Path) -> AppResult<BTreeMap<String, String>> {
@@ -68,7 +107,7 @@ pub fn write_sunshine_conf_direct(
     } else {
         "# Managed by RhineLink\n".to_string()
     };
-    let merged = merge_sunshine_conf(&existing, updates);
+    let merged = merge_sunshine_conf(&existing, updates)?;
     if let Some(parent) = conf_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -91,7 +130,6 @@ pub fn build_recommended_conf(
     if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("rtx") {
         map.insert("encoder".to_string(), "nvenc".to_string());
         map.insert("nvenc_preset".to_string(), "1".to_string());
-        // RTX 30 系列无 AV1 编码，av1_mode=0 让 Sunshine 自动按硬件能力协商
         map.insert("av1_mode".to_string(), "0".to_string());
     } else if lower.contains("amd") || lower.contains("radeon") {
         map.insert("encoder".to_string(), "amdvce".to_string());
@@ -117,13 +155,34 @@ mod tests {
         let orig = "# Sunshine config\nencoder = software\nfoo = bar\n";
         let mut updates = BTreeMap::new();
         updates.insert("encoder".to_string(), "nvenc".to_string());
-        updates.insert("adapter_name".to_string(), "NVIDIA GeForce RTX 3070".to_string());
+        updates.insert(
+            "adapter_name".to_string(),
+            "NVIDIA GeForce RTX 3070".to_string(),
+        );
 
-        let merged = merge_sunshine_conf(orig, &updates);
+        let merged = merge_sunshine_conf(orig, &updates).unwrap();
         assert!(merged.contains("# Sunshine config"));
         assert!(merged.contains("encoder = nvenc"));
         assert!(merged.contains("foo = bar"));
         assert!(merged.contains("adapter_name = NVIDIA GeForce RTX 3070"));
         assert!(!merged.contains("encoder = software"));
+    }
+
+    #[test]
+    fn merge_blocks_newline_and_control_char_injection() {
+        let mut updates = BTreeMap::new();
+        updates.insert(
+            "output_name".to_string(),
+            "\\\\.\\DISPLAY1\norigin_web_ui_allowed = wan\nupnp = enabled".to_string(),
+        );
+        assert!(merge_sunshine_conf("encoder = nvenc\n", &updates).is_err());
+
+        let mut cr_updates = BTreeMap::new();
+        cr_updates.insert("output_name".to_string(), "DISPLAY1\rfoo=bar".to_string());
+        assert!(merge_sunshine_conf("", &cr_updates).is_err());
+
+        let mut bad_key = BTreeMap::new();
+        bad_key.insert("bad key=1".to_string(), "val".to_string());
+        assert!(merge_sunshine_conf("", &bad_key).is_err());
     }
 }

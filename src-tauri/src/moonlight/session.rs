@@ -11,11 +11,13 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::sync::oneshot;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -58,19 +60,24 @@ impl Default for SessionSnapshot {
     }
 }
 
+#[derive(Default)]
+struct SessionInner {
+    snapshot: SessionSnapshot,
+    generation: u64,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    /// 直接向正在运行的子进程监控任务发送终止信号，确保进程通过 Child::kill() 被彻底清理
+    kill_tx: Option<oneshot::Sender<()>>,
+}
+
 pub struct SessionManager {
-    snapshot: Arc<Mutex<SessionSnapshot>>,
-    generation: Arc<AtomicU64>,
-    cancel_current: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    inner: Arc<Mutex<SessionInner>>,
     ws_ctrl: Arc<ClientWsController>,
 }
 
 impl Default for SessionManager {
     fn default() -> Self {
         Self {
-            snapshot: Arc::new(Mutex::new(SessionSnapshot::default())),
-            generation: Arc::new(AtomicU64::new(0)),
-            cancel_current: Arc::new(Mutex::new(None)),
+            inner: Arc::new(Mutex::new(SessionInner::default())),
             ws_ctrl: Arc::new(ClientWsController::default()),
         }
     }
@@ -78,7 +85,7 @@ impl Default for SessionManager {
 
 impl SessionManager {
     pub fn current(&self) -> SessionSnapshot {
-        self.snapshot.lock().unwrap().clone()
+        self.inner.lock().unwrap().snapshot.clone()
     }
 
     fn emit_snapshot(app: &Option<AppHandle>, snap: &SessionSnapshot) {
@@ -97,47 +104,52 @@ impl SessionManager {
         profile: &Profile,
         app_handle: &Option<AppHandle>,
     ) -> AppResult<(u64, Arc<AtomicBool>)> {
-        let snap = {
-            let mut g = self.snapshot.lock().unwrap();
-            if g.state != SessionState::Idle {
+        let (gen, cancel_flag, snap) = {
+            let mut g = self.inner.lock().unwrap();
+            if g.snapshot.state != SessionState::Idle {
                 return Err(AppError::Moonlight(
                     "已有正在进行的串流会话，请先结束当前会话".to_string(),
                 ));
             }
-            g.state = initial_state;
-            g.host_ip = Some(host_ip.to_string());
-            g.host_name = Some(host_name.to_string());
-            g.profile_id = Some(profile.id.clone());
-            g.profile_name = Some(profile.name.clone());
-            g.app_name = Some(profile.host_app.clone());
-            g.started_at = None;
-            g.connect_ms = None;
-            g.pid = None;
-            g.last_error = None;
-            g.clone()
+            g.generation += 1;
+            let gen = g.generation;
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            g.cancel_flag = Some(cancel_flag.clone());
+            g.kill_tx = None;
+            g.snapshot = SessionSnapshot {
+                state: initial_state,
+                host_ip: Some(host_ip.to_string()),
+                host_name: Some(host_name.to_string()),
+                profile_id: Some(profile.id.clone()),
+                profile_name: Some(profile.name.clone()),
+                app_name: Some(profile.host_app.clone()),
+                started_at: None,
+                connect_ms: None,
+                pid: None,
+                last_error: None,
+            };
+            (gen, cancel_flag, g.snapshot.clone())
         };
 
-        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        *self.cancel_current.lock().unwrap() = Some(cancel_flag.clone());
         Self::emit_snapshot(app_handle, &snap);
         Ok((gen, cancel_flag))
     }
 
     fn rollback_if_gen(&self, gen: u64, err_msg: Option<String>, app_handle: &Option<AppHandle>) {
-        if self.generation.load(Ordering::SeqCst) != gen {
-            return;
-        }
         let snap = {
-            let mut g = self.snapshot.lock().unwrap();
-            *g = SessionSnapshot {
+            let mut g = self.inner.lock().unwrap();
+            if g.generation != gen {
+                return;
+            }
+            g.cancel_flag = None;
+            g.kill_tx = None;
+            g.snapshot = SessionSnapshot {
                 state: SessionState::Idle,
                 last_error: err_msg,
                 ..Default::default()
             };
-            g.clone()
+            g.snapshot.clone()
         };
-        *self.cancel_current.lock().unwrap() = None;
         Self::emit_snapshot(app_handle, &snap);
     }
 
@@ -147,16 +159,146 @@ impl SessionManager {
         app: &Option<AppHandle>,
         mutate: impl FnOnce(&mut SessionSnapshot),
     ) -> bool {
-        if self.generation.load(Ordering::SeqCst) != gen {
-            return false;
-        }
         let snap = {
-            let mut g = self.snapshot.lock().unwrap();
-            mutate(&mut g);
-            g.clone()
+            let mut g = self.inner.lock().unwrap();
+            if g.generation != gen {
+                return false;
+            }
+            mutate(&mut g.snapshot);
+            g.snapshot.clone()
         };
         Self::emit_snapshot(app, &snap);
         true
+    }
+
+    /// 将已 spawn 的子进程原子绑定到当前代号 `gen`。
+    /// 若在 spawn 期间 `stop_session` 已递增 generation，则立即 kill + wait 清理子进程，杜绝孤儿进程。
+    async fn attach_or_kill_spawned_child(
+        &self,
+        gen: u64,
+        mut child: tokio::process::Child,
+        connect_ms: u64,
+        clipboard: Arc<ClipboardSyncHandle>,
+        clipboard_mode: String,
+        agent_client: Option<AgentClient>,
+        host_ip: String,
+        agent_port: u16,
+        app_handle: Option<AppHandle>,
+    ) -> AppResult<SessionSnapshot> {
+        let pid = child.id();
+        let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
+
+        let attached_snap = {
+            let mut g = self.inner.lock().unwrap();
+            if g.generation != gen
+                || g.cancel_flag
+                    .as_ref()
+                    .map(|f| f.load(Ordering::SeqCst))
+                    .unwrap_or(false)
+            {
+                None
+            } else {
+                g.kill_tx = Some(kill_tx);
+                g.snapshot.state = SessionState::Streaming;
+                g.snapshot.started_at = Some(Utc::now().to_rfc3339());
+                g.snapshot.connect_ms = Some(connect_ms);
+                g.snapshot.pid = pid;
+                Some(g.snapshot.clone())
+            }
+        };
+
+        let Some(snap) = attached_snap else {
+            // 在 spawn 完成前会话已被取消：立即杀死并回收子进程，绝不产生孤儿进程
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(AppError::Moonlight("会话启动已被取消".to_string()));
+        };
+
+        let _ = set_keep_awake(true);
+        clipboard.set_active(clipboard_mode != "off");
+        if let Some(client) = agent_client {
+            self.ws_ctrl.connect(
+                client,
+                host_ip,
+                agent_port,
+                clipboard.clone(),
+                clipboard_mode,
+                app_handle.clone(),
+            );
+        }
+        Self::emit_snapshot(&app_handle, &snap);
+
+        // 后台监控子进程退出，同时响应 stop_session 发来的直接终止信号
+        let inner_ref = self.inner.clone();
+        let ws_ref = self.ws_ctrl.clone();
+        let app_ref = app_handle.clone();
+        tokio::spawn(async move {
+            let mut stdout_pipe = child.stdout.take();
+            let mut stderr_pipe = child.stderr.take();
+
+            let killed_by_stop = tokio::select! {
+                _ = &mut kill_rx => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    true
+                }
+                status_res = child.wait() => {
+                    let mut stdout_buf = Vec::new();
+                    let mut stderr_buf = Vec::new();
+                    if let Some(mut s) = stdout_pipe.take() {
+                        let _ = s.read_to_end(&mut stdout_buf).await;
+                    }
+                    if let Some(mut s) = stderr_pipe.take() {
+                        let _ = s.read_to_end(&mut stderr_buf).await;
+                    }
+
+                    let err_msg = match status_res {
+                        Ok(st) if st.success() => None,
+                        Ok(st) => {
+                            let combined = format!(
+                                "{}\n{}",
+                                String::from_utf8_lossy(&stdout_buf),
+                                String::from_utf8_lossy(&stderr_buf)
+                            );
+                            Some(translate_moonlight_error(st.code(), &combined))
+                        }
+                        Err(e) => Some(format!("监控 Moonlight 进程异常: {e}")),
+                    };
+
+                    ws_ref.disconnect();
+                    clipboard.set_active(false);
+                    let _ = set_keep_awake(false);
+
+                    let next = {
+                        let mut g = inner_ref.lock().unwrap();
+                        if g.generation != gen {
+                            None
+                        } else {
+                            g.cancel_flag = None;
+                            g.kill_tx = None;
+                            g.snapshot = SessionSnapshot {
+                                state: SessionState::Idle,
+                                last_error: err_msg,
+                                ..Default::default()
+                            };
+                            Some(g.snapshot.clone())
+                        }
+                    };
+                    if let Some(s) = next {
+                        Self::emit_snapshot(&app_ref, &s);
+                    }
+                    false
+                }
+            };
+
+            if killed_by_stop {
+                ws_ref.disconnect();
+                clipboard.set_active(false);
+                let _ = set_keep_awake(false);
+            }
+        });
+
+        Ok(snap)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -180,7 +322,6 @@ impl SessionManager {
             )));
         }
 
-        // 原子抢占状态（发生在首个 .await 之前）
         let initial_state = if auto_pair {
             SessionState::Pairing
         } else {
@@ -192,7 +333,6 @@ impl SessionManager {
         let t0 = Instant::now();
         let local_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "RhineLink-PC".to_string());
 
-        // 1. 如启用自动配对，检查对端是否运行 Agent 且已互信
         if auto_pair {
             if let Ok(hello) = agent_client.hello(&host_ip, agent_port).await {
                 if cancel_flag.load(Ordering::SeqCst) {
@@ -220,11 +360,10 @@ impl SessionManager {
             return Err(AppError::Moonlight("连接已被用户取消".to_string()));
         }
 
-        // 2. 启动 Moonlight stream
         if !self.update_if_gen(gen, &app_handle, |s| {
             s.state = SessionState::Starting;
         }) {
-            return Err(AppError::Moonlight("会话已被新的状态覆盖".to_string()));
+            return Err(AppError::Moonlight("会话已被取消或覆盖".to_string()));
         }
 
         let native_res = primary_display_resolution();
@@ -234,7 +373,8 @@ impl SessionManager {
         let mut cmd = Command::new(&moonlight_exe);
         cmd.args(&args)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         let child = match cmd.spawn() {
             Ok(c) => c,
@@ -245,67 +385,19 @@ impl SessionManager {
             }
         };
 
-        let pid = child.id();
         let connect_ms = t0.elapsed().as_millis() as u64;
-
-        let _ = set_keep_awake(true);
-        clipboard.set_active(clipboard_mode != "off");
-        self.ws_ctrl.connect(
-            agent_client,
-            host_ip.clone(),
-            agent_port,
-            clipboard.clone(),
+        self.attach_or_kill_spawned_child(
+            gen,
+            child,
+            connect_ms,
+            clipboard,
             clipboard_mode,
-            app_handle.clone(),
-        );
-
-        self.update_if_gen(gen, &app_handle, |s| {
-            s.state = SessionState::Streaming;
-            s.started_at = Some(Utc::now().to_rfc3339());
-            s.connect_ms = Some(connect_ms);
-            s.pid = pid;
-        });
-
-        // 后台监控 Moonlight 子进程退出（仅当 generation 仍匹配时回写 Idle）
-        let snap_ref = self.snapshot.clone();
-        let gen_ref = self.generation.clone();
-        let ws_ref = self.ws_ctrl.clone();
-        let app_ref = app_handle.clone();
-        tokio::spawn(async move {
-            let res = child.wait_with_output().await;
-            if gen_ref.load(Ordering::SeqCst) != gen {
-                return;
-            }
-            ws_ref.disconnect();
-            clipboard.set_active(false);
-            let _ = set_keep_awake(false);
-
-            let err_msg = match res {
-                Ok(out) if out.status.success() => None,
-                Ok(out) => {
-                    let combined = format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    );
-                    Some(translate_moonlight_error(out.status.code(), &combined))
-                }
-                Err(e) => Some(format!("监控 Moonlight 进程异常: {e}")),
-            };
-
-            let next = {
-                let mut g = snap_ref.lock().unwrap();
-                *g = SessionSnapshot {
-                    state: SessionState::Idle,
-                    last_error: err_msg,
-                    ..Default::default()
-                };
-                g.clone()
-            };
-            Self::emit_snapshot(&app_ref, &next);
-        });
-
-        Ok(self.current())
+            Some(agent_client),
+            host_ip,
+            agent_port,
+            app_handle,
+        )
+        .await
     }
 
     pub async fn stop_session(
@@ -314,25 +406,33 @@ impl SessionManager {
         quit_remote_app: bool,
         app_handle: Option<AppHandle>,
     ) -> AppResult<()> {
-        // 标记取消任何正在配对/启动中的异步流程，并递增 generation 使旧监控回调失效
-        if let Some(flag) = self.cancel_current.lock().unwrap().take() {
-            flag.store(true, Ordering::SeqCst);
-        }
-        self.generation.fetch_add(1, Ordering::SeqCst);
-
-        let (pid, host_ip, should_transition) = {
-            let mut g = self.snapshot.lock().unwrap();
-            let active = g.state != SessionState::Idle;
-            let pid = g.pid;
-            let ip = g.host_ip.clone();
-            if active {
-                g.state = SessionState::Ending;
+        let (pid, host_ip, kill_tx, ending_snap) = {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(flag) = g.cancel_flag.take() {
+                flag.store(true, Ordering::SeqCst);
             }
-            (pid, ip, active)
+            // 递增代号：任何正在 spawn 中的 start_session 均会检测到代号失配并立即 kill 子进程
+            g.generation += 1;
+            let kill_tx = g.kill_tx.take();
+            let active = g.snapshot.state != SessionState::Idle;
+            let pid = g.snapshot.pid;
+            let ip = g.snapshot.host_ip.clone();
+            let ending = if active {
+                g.snapshot.state = SessionState::Ending;
+                Some(g.snapshot.clone())
+            } else {
+                None
+            };
+            (pid, ip, kill_tx, ending)
         };
 
-        if should_transition {
-            Self::emit_snapshot(&app_handle, &self.current());
+        if let Some(s) = ending_snap {
+            Self::emit_snapshot(&app_handle, &s);
+        }
+
+        // 优先通过直接句柄 kill 信号终止子进程，避免只依赖 snapshot.pid
+        if let Some(tx) = kill_tx {
+            let _ = tx.send(());
         }
 
         self.ws_ctrl.disconnect();
@@ -356,9 +456,9 @@ impl SessionManager {
         }
 
         let idle = {
-            let mut g = self.snapshot.lock().unwrap();
-            *g = SessionSnapshot::default();
-            g.clone()
+            let mut g = self.inner.lock().unwrap();
+            g.snapshot = SessionSnapshot::default();
+            g.snapshot.clone()
         };
         Self::emit_snapshot(&app_handle, &idle);
         Ok(())
@@ -398,5 +498,56 @@ mod tests {
             .count();
         assert_eq!(winners, 1);
         assert_eq!(mgr.current().state, SessionState::Pairing);
+    }
+
+    #[tokio::test]
+    async fn stop_during_starting_kills_newly_spawned_child_no_orphan() {
+        let mgr = SessionManager::default();
+        let profile = builtin_profiles().into_iter().next().unwrap();
+        let (gen, _flag) = mgr
+            .try_begin_session(SessionState::Starting, "100.64.0.10", "Host", &profile, &None)
+            .unwrap();
+
+        // 模拟在 Starting 状态、子进程尚未写入 pid 时收到 stop_session
+        mgr.stop_session(None, false, None).await.unwrap();
+        assert_eq!(mgr.current().state, SessionState::Idle);
+
+        // 此时 spawn 才返回：attach_or_kill_spawned_child 必须检测 generation 失配并立即 kill 该子进程
+        #[cfg(windows)]
+        let child = Command::new("cmd")
+            .args(["/C", "ping", "-n", "15", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy child");
+        #[cfg(not(windows))]
+        let child = Command::new("sleep").arg("15").spawn().unwrap();
+
+        let pid = child.id().expect("child pid");
+        let cb = ClipboardSyncHandle::new(None);
+        let res = mgr
+            .attach_or_kill_spawned_child(
+                gen,
+                child,
+                10,
+                cb,
+                "off".to_string(),
+                None,
+                "100.64.0.10".to_string(),
+                47100,
+                None,
+            )
+            .await;
+
+        assert!(res.is_err());
+        assert_eq!(mgr.current().state, SessionState::Idle);
+
+        // 校验操作系统中不再存在该 PID（已被彻底杀死并 wait 回收）
+        let mut sys = sysinfo::System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        assert!(
+            sys.process(sysinfo::Pid::from_u32(pid)).is_none(),
+            "PID {pid} 不应残留为孤儿进程"
+        );
     }
 }

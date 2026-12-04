@@ -54,12 +54,22 @@ impl AgentClient {
             .header("X-RL-Sig", h.sig)
     }
 
+    /// 优先通过 Ed25519 签名调用 `/v1/hello-authed` 验证互信并获取主机详情；未互信时回退至公开 `/v1/hello`
     pub async fn hello(&self, host_ip: &str, port: u16) -> AppResult<AgentHelloInfo> {
-        let url = format!(
-            "{}/v1/hello?key_id={}",
-            Self::base_url(host_ip, port),
-            self.identity.key_id
-        );
+        let authed_path = "/v1/hello-authed";
+        let empty = BTreeMap::new();
+        let authed_url = format!("{}{}", Self::base_url(host_ip, port), authed_path);
+        if let Ok(resp) = self
+            .attach_auth(self.http.get(authed_url), "GET", authed_path, &empty, &[])
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                return Ok(resp.json().await?);
+            }
+        }
+
+        let url = format!("{}/v1/hello", Self::base_url(host_ip, port));
         let resp = self.http.get(url).send().await?;
         if !resp.status().is_success() {
             return Err(AppError::Agent(format!(

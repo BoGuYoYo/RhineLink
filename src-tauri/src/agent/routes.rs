@@ -10,33 +10,41 @@ use crate::elevate::{run_or_elevate, ElevatedTask};
 use crate::paths::{detect_all_tools, sunshine_config_dir};
 use crate::power::{execute_power_action, PowerAction};
 use crate::sunshine::api::SunshineClient;
+use crate::sunshine::conf::validate_conf_value;
 use crate::sunshine::installer::query_sunshine_service;
 use crate::sunshine::load_sunshine_password;
 use crate::tailscale::{is_tailscale_ip, AgentHelloInfo};
 use crate::transfer::{
     handle_chunk_upload, resolve_safe_download_path, ChunkUploadMeta, CHUNK_SIZE_BYTES,
+    MAX_FILE_BYTES,
 };
 use crate::wol::{get_primary_mac_address, send_wol_packet};
-use axum::body::{to_bytes, Body};
+use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State, WebSocketUpgrade};
-use axum::http::{HeaderMap, Request, StatusCode};
+use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::broadcast;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+use tokio::sync::{broadcast, Semaphore};
 
 pub const TRUST_REQUEST_TTL_SECS: i64 = 300; // 5 分钟过期
 pub const MAX_PENDING_TRUSTS: usize = 16;
 pub const TRUST_RATE_WINDOW_SECS: i64 = 300;
 pub const TRUST_RATE_MAX_PER_IP: usize = 5;
+pub const MAX_CONCURRENT_DOWNLOADS: usize = 4;
+pub const MAX_CONCURRENT_UPLOADS: usize = 8;
+pub const MAX_DOWNLOAD_BYTES: u64 = MAX_FILE_BYTES; // 16 GiB 流式下载上限
+const DOWNLOAD_STREAM_BUF_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingTrustRequest {
@@ -60,6 +68,8 @@ pub struct AgentState {
     pub pending_trusts: Arc<RwLock<HashMap<String, PendingTrustRequest>>>,
     /// 按远程 IP 记录最近互信请求时间戳，防止公开接口被刷爆弹窗
     pub trust_rate_limit: Arc<RwLock<HashMap<IpAddr, VecDeque<i64>>>>,
+    pub download_semaphore: Arc<Semaphore>,
+    pub upload_semaphore: Arc<Semaphore>,
     pub ws_tx: broadcast::Sender<WsMessage>,
     pub clipboard: Arc<ClipboardSyncHandle>,
     pub app_handle: Option<AppHandle>,
@@ -71,11 +81,12 @@ pub fn prune_expired_trusts(map: &mut HashMap<String, PendingTrustRequest>, now_
 
 pub fn build_router(state: AgentState) -> Router {
     let public = Router::new()
-        .route("/v1/hello", get(hello_handler))
+        .route("/v1/hello", get(hello_public_handler))
         .route("/v1/trust/request", post(trust_request_handler))
         .route("/v1/trust/status", get(trust_status_handler));
 
     let authed = Router::new()
+        .route("/v1/hello-authed", get(hello_authed_handler))
         .route("/v1/sunshine/pin", post(sunshine_pin_handler))
         .route("/v1/sunshine/apps", get(sunshine_apps_handler))
         .route("/v1/displays", get(displays_handler))
@@ -133,7 +144,6 @@ async fn ed25519_auth_middleware(
     let headers = req.headers().clone();
 
     let (mut parts, body) = req.into_parts();
-    // 严格限制单个请求体不大于分片上限（4MB + 少量开销）
     let body_bytes = match to_bytes(body, CHUNK_SIZE_BYTES + 64 * 1024).await {
         Ok(b) => b,
         Err(e) => {
@@ -218,7 +228,6 @@ fn extract_auth_headers(headers: &HeaderMap, query: &str) -> Option<AuthHeaders>
         return Some(h);
     }
 
-    // WebSocket 握手支持 query 参数签名
     let mut map = HashMap::new();
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
@@ -261,67 +270,57 @@ fn url_decode_simple(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-#[derive(Deserialize)]
-struct HelloQuery {
-    key_id: Option<String>,
-}
-
-/// 最小化信息暴露：未互信客户端仅返回基础识别信息，MAC/GPU/Sunshine 详情仅对已互信设备或显式配置开启者可见
-async fn hello_handler(
-    State(state): State<AgentState>,
-    Query(q): Query<HelloQuery>,
-) -> Json<AgentHelloInfo> {
-    let cfg = state.config.read().unwrap().clone();
-    let trusted = q
-        .key_id
-        .as_deref()
-        .map(|kid| cfg.trusted_clients.iter().any(|c| c.key_id == kid))
-        .unwrap_or(false);
-
+/// 公开 `/v1/hello` 永不返回敏感设备指纹（MAC/GPU/Sunshine），也不凭未验证的 query `key_id` 宣告互信。
+/// 已互信客户端请使用 Ed25519 签名的 `GET /v1/hello-authed` 获取完整主机详情。
+async fn hello_public_handler() -> Json<AgentHelloInfo> {
     let hostname = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "RhineLink-Host".to_string());
 
-    let reveal_details = trusted || cfg.host.expose_device_fingerprint;
+    Json(AgentHelloInfo {
+        hostname,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        sunshine_ready: false,
+        paired_with_client: false,
+        trusted: false,
+        capabilities: vec!["trust".to_string()],
+        mac_address: None,
+        gpu_name: None,
+    })
+}
 
-    let sunshine_ready = if reveal_details {
-        query_sunshine_service().running
+/// 经 Ed25519 签名验证后的 `/v1/hello-authed`，向真实持有私钥的互信客户端返回完整主机状态与指纹
+async fn hello_authed_handler(
+    State(state): State<AgentState>,
+    Extension(_peer): Extension<TrustedPeer>,
+) -> Json<AgentHelloInfo> {
+    let cfg = state.config.read().unwrap().clone();
+    let hostname = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "RhineLink-Host".to_string());
+
+    let sunshine_ready = query_sunshine_service().running;
+    let mac_address = get_primary_mac_address();
+    let gpu_name = if !cfg.host.adapter_name.is_empty() {
+        Some(cfg.host.adapter_name.clone())
     } else {
-        false
-    };
-    let mac_address = if reveal_details {
-        get_primary_mac_address()
-    } else {
-        None
-    };
-    let gpu_name = if reveal_details {
-        if !cfg.host.adapter_name.is_empty() {
-            Some(cfg.host.adapter_name.clone())
-        } else {
-            crate::display::detect_primary_gpu()
-        }
-    } else {
-        None
+        crate::display::detect_primary_gpu()
     };
 
     Json(AgentHelloInfo {
         hostname,
         version: env!("CARGO_PKG_VERSION").to_string(),
         sunshine_ready,
-        paired_with_client: trusted,
-        trusted,
-        capabilities: if reveal_details {
-            vec![
-                "sunshine-pin".to_string(),
-                "displays".to_string(),
-                "clipboard".to_string(),
-                "files".to_string(),
-                "power".to_string(),
-                "wol-relay".to_string(),
-            ]
-        } else {
-            vec!["trust".to_string()]
-        },
+        paired_with_client: true,
+        trusted: true,
+        capabilities: vec![
+            "sunshine-pin".to_string(),
+            "displays".to_string(),
+            "clipboard".to_string(),
+            "files".to_string(),
+            "power".to_string(),
+            "wol-relay".to_string(),
+        ],
         mac_address,
         gpu_name,
     })
@@ -341,7 +340,6 @@ async fn trust_request_handler(
 ) -> Response {
     let now = Utc::now().timestamp();
 
-    // 1. 按远程 IP 限流（5 分钟内最多 5 次）
     {
         let mut rl = state.trust_rate_limit.write().unwrap();
         if rl.len() > 256 {
@@ -369,7 +367,6 @@ async fn trust_request_handler(
         queue.push_back(now);
     }
 
-    // 2. 严格校验 Ed25519 公钥合法性、key_id 派生一致性与客户端名称长度
     let derived_key_id = match validate_public_key_and_id(&body.public_key_b64, &body.key_id) {
         Ok(id) => id,
         Err(e) => {
@@ -393,7 +390,6 @@ async fn trust_request_handler(
             .into_response();
     }
 
-    // 3. 清理过期请求并限制待审批队列上限（以 request_id 为主键，禁止覆盖旧请求）
     let req_id = uuid::Uuid::new_v4().to_string();
     let code = compute_trust_code(body.public_key_b64.trim(), &state.identity.public_key_b64);
     let pending = PendingTrustRequest {
@@ -468,7 +464,6 @@ async fn trust_status_handler(
     Json(serde_json::json!({ "status": status, "trusted": trusted }))
 }
 
-/// Host 本地 UI 调用此函数，通过唯一 request_id 批准或拒绝未过期的互信请求
 pub fn resolve_trust_request(
     state: &AgentState,
     request_id: &str,
@@ -563,10 +558,35 @@ struct SelectDisplayBody {
     output_name: String,
 }
 
+/// 严格校验 `output_name`：禁止换行/控制字符，且非空时必须命中本机 `enumerate_displays()` 已知显示器列表
 async fn select_display_handler(
     State(state): State<AgentState>,
     Json(body): Json<SelectDisplayBody>,
 ) -> Response {
+    if let Err(e) = validate_conf_value(&body.output_name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    if !body.output_name.is_empty() {
+        let known_displays = enumerate_displays();
+        if !known_displays
+            .iter()
+            .any(|d| d.device_name == body.output_name)
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("未知的显示器标识: {}", body.output_name)
+                })),
+            )
+                .into_response();
+        }
+    }
+
     let cfg = state.config.read().unwrap().clone();
     let tools = detect_all_tools(&cfg.paths);
     let Some(exe) = tools.sunshine.path else {
@@ -630,13 +650,20 @@ async fn power_handler(AxumPath(action): AxumPath<String>) -> Response {
     }
 }
 
-/// 严格校验所有必填上传头（拒绝缺失与静默默认值），并绑定经 Ed25519 验证的 client_key_id
 async fn file_upload_handler(
     State(state): State<AgentState>,
     Extension(peer): Extension<TrustedPeer>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Bytes,
 ) -> Response {
+    let Ok(_permit) = state.upload_semaphore.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "并发上传数已达上限，请稍后重试" })),
+        )
+            .into_response();
+    };
+
     let require_hdr = |name: &str| -> Result<String, Response> {
         headers
             .get(name)
@@ -731,10 +758,56 @@ struct DownloadQuery {
     path: String,
 }
 
+/// 解析单段 HTTP `Range: bytes=start-end` 请求头
+fn parse_byte_range(range_hdr: &str, file_size: u64) -> Result<(u64, u64), ()> {
+    if file_size == 0 {
+        return Err(());
+    }
+    let spec = range_hdr.trim().strip_prefix("bytes=").ok_or(())?;
+    if spec.contains(',') {
+        return Err(());
+    }
+    let (start_s, end_s) = spec.split_once('-').ok_or(())?;
+    if start_s.is_empty() {
+        // bytes=-N (最后 N 字节)
+        let suffix: u64 = end_s.parse().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let len = suffix.min(file_size);
+        Ok((file_size - len, file_size - 1))
+    } else {
+        let start: u64 = start_s.parse().map_err(|_| ())?;
+        if start >= file_size {
+            return Err(());
+        }
+        let end = if end_s.is_empty() {
+            file_size - 1
+        } else {
+            let parsed_end: u64 = end_s.parse().map_err(|_| ())?;
+            if parsed_end < start {
+                return Err(());
+            }
+            parsed_end.min(file_size - 1)
+        };
+        Ok((start, end))
+    }
+}
+
+/// 流式下载接口：支持并发信号量限流、16 GiB 上限、HTTP Range 分段读取，恒定 64 KiB 内存占用
 async fn file_download_handler(
     State(state): State<AgentState>,
+    headers: HeaderMap,
     Query(q): Query<DownloadQuery>,
 ) -> Response {
+    let Ok(permit) = state.download_semaphore.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "并发下载数已达上限，请稍后重试" })),
+        )
+            .into_response();
+    };
+
     let roots: Vec<PathBuf> = {
         let cfg = state.config.read().unwrap();
         let mut r: Vec<PathBuf> = cfg
@@ -758,28 +831,111 @@ async fn file_download_handler(
         }
     };
 
-    match tokio::fs::read(&safe_path).await {
-        Ok(bytes) => {
-            let filename = safe_path
-                .file_name()
-                .and_then(|f| f.to_str())
-                .unwrap_or("file.bin");
-            (
-                StatusCode::OK,
-                [(
-                    axum::http::header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{filename}\""),
-                )],
-                bytes,
+    let mut file = match tokio::fs::File::open(&safe_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("打开文件失败: {e}") })),
             )
-                .into_response()
+                .into_response();
         }
-        Err(e) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("读取文件失败: {e}") })),
+    };
+
+    let file_size = match file.metadata().await {
+        Ok(m) => m.len(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("读取文件元数据失败: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if file_size > MAX_DOWNLOAD_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "文件体积超出单文件下载安全上限" })),
         )
-            .into_response(),
+            .into_response();
     }
+
+    let range_req = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    let (status, start, remaining, content_range_hdr) = if let Some(ref range_str) = range_req {
+        match parse_byte_range(range_str, file_size) {
+            Ok((s, e)) => {
+                if let Err(err) = file.seek(SeekFrom::Start(s)).await {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": format!("定位文件偏移失败: {err}") })),
+                    )
+                        .into_response();
+                }
+                let len = e - s + 1;
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    s,
+                    len,
+                    Some(format!("bytes {s}-{e}/{file_size}")),
+                )
+            }
+            Err(()) => {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{file_size}"))
+                    .body(Body::empty())
+                    .unwrap();
+            }
+        }
+    } else {
+        (StatusCode::OK, 0, file_size, None)
+    };
+    let _ = start;
+
+    let filename = safe_path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or("file.bin")
+        .replace('"', "_");
+
+    // 按 64 KiB 流式读取，并把 Semaphore permit 绑定到流生命周期，流结束自动释放并发名额
+    let body_stream = stream::try_unfold(
+        (file, remaining, permit),
+        |(mut f, rem, perm)| async move {
+            if rem == 0 {
+                return Ok::<Option<(Bytes, _)>, std::io::Error>(None);
+            }
+            let to_read = (rem as usize).min(DOWNLOAD_STREAM_BUF_BYTES);
+            let mut buf = vec![0u8; to_read];
+            let n = f.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            buf.truncate(n);
+            Ok(Some((Bytes::from(buf), (f, rem - n as u64, perm))))
+        },
+    );
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, remaining.to_string())
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        );
+    if let Some(cr) = content_range_hdr {
+        builder = builder.header(header::CONTENT_RANGE, cr);
+    }
+
+    builder
+        .body(Body::from_stream(body_stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 #[derive(Deserialize)]

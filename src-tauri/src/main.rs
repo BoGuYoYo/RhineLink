@@ -4,9 +4,9 @@
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    // 提权子任务入口：rhinelink.exe --elevated-task-pipe \\.\pipe\rhinelink-elev-...
-    if args.len() >= 3 && args[1] == "--elevated-task-pipe" {
-        if let Err(e) = rhinelink_lib::elevate::run_elevated_task_pipe(&args[2]) {
+    // 提权子任务入口：rhinelink.exe --elevated-task-pipe \\.\pipe\rhinelink-elev-... <token>
+    if args.len() >= 4 && args[1] == "--elevated-task-pipe" {
+        if let Err(e) = rhinelink_lib::elevate::run_elevated_task_pipe(&args[2], &args[3]) {
             eprintln!("Elevated task failed: {e}");
             std::process::exit(1);
         }

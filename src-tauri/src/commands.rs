@@ -267,14 +267,14 @@ pub async fn install_all_missing_runtimes_cmd(
 }
 
 #[tauri::command]
-pub fn remove_runtime_component_cmd(
+pub async fn remove_runtime_component_cmd(
     state: State<'_, AppRuntimeState>,
     component: RuntimeComponent,
 ) -> AppResult<()> {
     if matches!(component, RuntimeComponent::Sunshine) {
         state.managed_sunshine.stop();
     }
-    remove_managed_component(component)?;
+    remove_managed_component(component).await?;
     let mut cfg = state.config.write().unwrap();
     let root = runtime_root_dir();
     match component {
@@ -333,9 +333,9 @@ pub async fn refresh_tailscale_devices(
     for (idx, peer) in snap.peers.iter().enumerate() {
         if peer.online {
             let ip = peer.ip4.clone();
-            let kid = state.identity.key_id.clone();
+            let id = state.identity.clone();
             handles.push(tokio::spawn(async move {
-                (idx, probe_agent(&ip, agent_port, Some(&kid)).await)
+                (idx, probe_agent(&ip, agent_port, Some(&id)).await)
             }));
         }
     }

@@ -81,6 +81,12 @@ pub fn run() {
                 replay_guard: Arc::new(NonceReplayGuard::default()),
                 pending_trusts: Arc::new(RwLock::new(HashMap::new())),
                 trust_rate_limit: Arc::new(RwLock::new(HashMap::new())),
+                download_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                    crate::agent::routes::MAX_CONCURRENT_DOWNLOADS,
+                )),
+                upload_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                    crate::agent::routes::MAX_CONCURRENT_UPLOADS,
+                )),
                 ws_tx: ws_tx.clone(),
                 clipboard: clipboard.clone(),
                 app_handle: Some(app.handle().clone()),
@@ -147,9 +153,9 @@ pub fn run() {
                                 for peer in &snap.peers {
                                     if peer.online {
                                         let ip = peer.ip4.clone();
-                                        let kid = poll_id.key_id.clone();
+                                        let id = poll_id.clone();
                                         tasks.push(tokio::spawn(async move {
-                                            (ip.clone(), probe_agent(&ip, agent_port, Some(&kid)).await)
+                                            (ip.clone(), probe_agent(&ip, agent_port, Some(&id)).await)
                                         }));
                                     }
                                 }

@@ -5,6 +5,9 @@ use std::fmt;
 use std::path::PathBuf;
 use std::process::Command;
 
+/// 提权命名管道最大负载硬上限（1 MiB），防止恶意超大数据耗尽提权子进程内存
+pub const MAX_ELEVATED_PAYLOAD_BYTES: usize = 1024 * 1024;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "task", rename_all = "snake_case")]
 pub enum ElevatedTask {
@@ -65,28 +68,45 @@ impl fmt::Debug for ElevatedTask {
     }
 }
 
-/// 当程序以 `rhinelink.exe --elevated-task-pipe <pipe_name>` 启动时，
-/// 从父进程的一次性内存命名管道读取任务负载并执行（密码永不写入磁盘临时文件）。
-pub fn run_elevated_task_pipe(pipe_name: &str) -> AppResult<()> {
+/// 当程序以 `rhinelink.exe --elevated-task-pipe <pipe_name> <handshake_token>` 启动时，
+/// 向父进程的一次性受限 DACL 内存命名管道完成握手令牌认证，再按 1 MiB 上限读取任务并执行。
+pub fn run_elevated_task_pipe(pipe_name: &str, handshake_token: &str) -> AppResult<()> {
     if !pipe_name.starts_with(r"\\.\pipe\rhinelink-elev-") {
         return Err(AppError::Elevation("非法的提权命名管道名称".to_string()));
     }
-    let payload = read_payload_from_pipe(pipe_name)?;
+    if handshake_token.len() < 16
+        || handshake_token.len() > 128
+        || !handshake_token.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Err(AppError::Elevation("非法的提权握手令牌".to_string()));
+    }
+    let payload = read_payload_from_pipe(pipe_name, handshake_token)?;
     let task: ElevatedTask = serde_json::from_slice(&payload)?;
     execute_task_direct(&task)
 }
 
 #[cfg(windows)]
-fn read_payload_from_pipe(pipe_name: &str) -> AppResult<Vec<u8>> {
+fn read_payload_from_pipe(pipe_name: &str, handshake_token: &str) -> AppResult<Vec<u8>> {
     use std::fs::OpenOptions;
-    use std::io::Read;
+    use std::io::{Read, Write};
 
     let mut last_err = None;
-    for _ in 0..20 {
-        match OpenOptions::new().read(true).open(pipe_name) {
+    for _ in 0..25 {
+        match OpenOptions::new().read(true).write(true).open(pipe_name) {
             Ok(mut file) => {
+                // 1. 先发送一次性随机握手令牌证明身份
+                file.write_all(format!("{handshake_token}\n").as_bytes())?;
+                file.flush()?;
+
+                // 2. 严格限制读取上限为 MAX_ELEVATED_PAYLOAD_BYTES + 1
                 let mut buf = Vec::new();
-                file.read_to_end(&mut buf)?;
+                file.take((MAX_ELEVATED_PAYLOAD_BYTES as u64) + 1)
+                    .read_to_end(&mut buf)?;
+                if buf.len() > MAX_ELEVATED_PAYLOAD_BYTES {
+                    return Err(AppError::Elevation(
+                        "提权任务负载超过 1 MiB 安全上限，已拒绝执行".to_string(),
+                    ));
+                }
                 return Ok(buf);
             }
             Err(e) => {
@@ -102,12 +122,12 @@ fn read_payload_from_pipe(pipe_name: &str) -> AppResult<Vec<u8>> {
 }
 
 #[cfg(not(windows))]
-fn read_payload_from_pipe(_pipe_name: &str) -> AppResult<Vec<u8>> {
+fn read_payload_from_pipe(_pipe_name: &str, _handshake_token: &str) -> AppResult<Vec<u8>> {
     Err(AppError::Elevation("当前平台不支持 Windows 命名管道提权".to_string()))
 }
 
 /// 尝试直接执行（如当前已是管理员或有权限）；若权限不足则通过 UAC 启动自身提权子进程，
-/// 并通过一次性内存命名管道传递任务负载（绝不将敏感密码写入 `%TEMP%`）。
+/// 并通过仅限 Owner + Administrators DACL 的一次性内存命名管道传递任务负载。
 pub fn run_or_elevate(task: &ElevatedTask) -> AppResult<()> {
     match execute_task_direct(task) {
         Ok(()) => Ok(()),
@@ -145,7 +165,6 @@ pub fn execute_task_direct(task: &ElevatedTask) -> AppResult<()> {
                 .args(["--creds", username, password])
                 .status()?;
             if !status.success() {
-                // 错误信息绝不回显密码
                 return Err(AppError::Sunshine(format!(
                     "设置 Sunshine 凭据失败，退出码 {:?}",
                     status.code()
@@ -264,53 +283,116 @@ fn apply_firewall_rules(allow_lan: bool, agent_port: u16) -> AppResult<()> {
     Ok(())
 }
 
+/// 构造仅允许管道创建者 (OW) 与本地管理员组 (BA) 访问的 Win32 Named Pipe（内核 DACL 约束）
+#[cfg(windows)]
+fn create_restricted_named_pipe(
+    pipe_name: &str,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeServer, String> {
+    use std::ffi::c_void;
+    use tokio::net::windows::named_pipe::ServerOptions;
+    use windows::core::w;
+    use windows::Win32::Foundation::{LocalFree, FALSE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // D:(A;;GA;;;OW)(A;;GA;;;BA) = 仅允许 Owner 与 Built-in Administrators，拒绝其他本地用户
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("D:(A;;GA;;;OW)(A;;GA;;;BA)"),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    };
+    if let Err(e) = ok {
+        return Err(format!("构造命名管道 SDDL 安全描述符失败: {e}"));
+    }
+
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: FALSE,
+    };
+
+    let server_res = unsafe {
+        ServerOptions::new()
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .access_inbound(true)
+            .access_outbound(true)
+            .create_with_security_attributes_raw(pipe_name, &mut sa as *mut _ as *mut c_void)
+    };
+
+    unsafe {
+        let _ = LocalFree(HLOCAL(sd.0));
+    }
+
+    server_res.map_err(|e| format!("创建受限 DACL 命名管道失败: {e}"))
+}
+
 #[cfg(windows)]
 fn spawn_elevated_self(task: &ElevatedTask) -> AppResult<()> {
-    use tokio::io::AsyncWriteExt;
-    use tokio::net::windows::named_pipe::ServerOptions;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use windows::core::{w, HSTRING};
-    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
     use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let payload = serde_json::to_vec(task)?;
+    if payload.len() > MAX_ELEVATED_PAYLOAD_BYTES {
+        return Err(AppError::Elevation("提权任务负载超出 1 MiB 上限".to_string()));
+    }
 
     let exe = std::env::current_exe()?;
     let pipe_name = format!(r"\\.\pipe\rhinelink-elev-{}", uuid::Uuid::new_v4().simple());
-    let payload = serde_json::to_vec(task)?;
+    let handshake_token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
 
-    // 在独立线程中开启单实例一次性命名管道（max_instances=1，发送完即关闭，绝不写磁盘）
     let pipe_for_srv = pipe_name.clone();
+    let expected_token = handshake_token.clone();
     let pipe_thread = std::thread::spawn(move || -> Result<(), String> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
         rt.block_on(async move {
-            let mut server = ServerOptions::new()
-                .first_pipe_instance(true)
-                .max_instances(1)
-                .access_inbound(false)
-                .access_outbound(true)
-                .create(&pipe_for_srv)
-                .map_err(|e| e.to_string())?;
+            let server = create_restricted_named_pipe(&pipe_for_srv)?;
 
             tokio::time::timeout(std::time::Duration::from_secs(45), server.connect())
                 .await
                 .map_err(|_| "等待 UAC 子进程连接命名管道超时".to_string())?
                 .map_err(|e| e.to_string())?;
 
+            // 验证子进程发回的一次性握手随机数，通过后再发送敏感任务负载
+            let mut reader = BufReader::new(server);
+            let mut line = String::new();
+            tokio::time::timeout(std::time::Duration::from_secs(5), reader.read_line(&mut line))
+                .await
+                .map_err(|_| "等待子进程握手令牌超时".to_string())?
+                .map_err(|e| e.to_string())?;
+
+            if line.trim() != expected_token {
+                return Err("提权命名管道握手令牌不匹配，已拒绝下发负载".to_string());
+            }
+
+            let mut server = reader.into_inner();
             server.write_all(&payload).await.map_err(|e| e.to_string())?;
             server.flush().await.map_err(|e| e.to_string())?;
             Ok(())
         })
     });
 
-    // 短暂等待管道创建完成
     std::thread::sleep(std::time::Duration::from_millis(80));
 
-    // 使用 Win32 ShellExecuteExW("runas") 直接拉起自身，彻底避免 PowerShell 字符串拼接
     let file_h = HSTRING::from(exe.as_os_str());
-    let params_h = HSTRING::from(format!("--elevated-task-pipe {pipe_name}"));
+    let params_h = HSTRING::from(format!("--elevated-task-pipe {pipe_name} {handshake_token}"));
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
@@ -366,8 +448,47 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_pipe_names() {
-        assert!(run_elevated_task_pipe(r"C:\Windows\System32\cmd.exe").is_err());
-        assert!(run_elevated_task_pipe(r"\\.\pipe\other-app").is_err());
+    fn rejects_invalid_pipe_names_and_tokens() {
+        let ok_tok = "0123456789abcdef0123456789abcdef";
+        assert!(run_elevated_task_pipe(r"C:\Windows\System32\cmd.exe", ok_tok).is_err());
+        assert!(run_elevated_task_pipe(r"\\.\pipe\other-app", ok_tok).is_err());
+        assert!(run_elevated_task_pipe(r"\\.\pipe\rhinelink-elev-1234", "short").is_err());
+        assert!(run_elevated_task_pipe(r"\\.\pipe\rhinelink-elev-1234", "bad token with spaces!").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restricted_named_pipe_handshake_roundtrip() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let pipe = format!(r"\\.\pipe\rhinelink-elev-test-{}", uuid::Uuid::new_v4().simple());
+        let tok = format!("{}", uuid::Uuid::new_v4().simple());
+        let pipe_srv = pipe.clone();
+        let tok_srv = tok.clone();
+
+        let srv_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let server = create_restricted_named_pipe(&pipe_srv).expect("create DACL pipe");
+                server.connect().await.unwrap();
+                let mut reader = BufReader::new(server);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert_eq!(line.trim(), tok_srv);
+                let mut s = reader.into_inner();
+                s.write_all(br#"{"task":"restart_sunshine_service"}"#)
+                    .await
+                    .unwrap();
+                s.flush().await.unwrap();
+            });
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let got = read_payload_from_pipe(&pipe, &tok).expect("read pipe");
+        assert_eq!(got, br#"{"task":"restart_sunshine_service"}"#);
+        srv_handle.join().unwrap();
     }
 }

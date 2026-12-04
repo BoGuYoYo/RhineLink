@@ -4,11 +4,12 @@ use directories::BaseDirs;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
@@ -17,7 +18,7 @@ const MAX_EXTRACTED_BYTES: u64 = 600 * 1024 * 1024; // 600 MiB 解压防炸弹�
 const MAX_EXTRACTED_FILES: usize = 5000;
 const USER_AGENT: &str = "RhineLink-RuntimeManager/0.1";
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeComponent {
     Moonlight,
@@ -44,6 +45,24 @@ impl RuntimeComponent {
             RuntimeComponent::Tailscale => "Tailscale 组网客户端",
         }
     }
+
+    fn lock_bucket(&self) -> &'static str {
+        match self {
+            RuntimeComponent::Moonlight => "moonlight",
+            RuntimeComponent::Sunshine | RuntimeComponent::SunshineMsi => "sunshine",
+            RuntimeComponent::Tailscale => "tailscale",
+        }
+    }
+}
+
+fn component_install_lock(component: RuntimeComponent) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<&'static str, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = registry.lock().unwrap();
+    map.entry(component.lock_bucket())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,16 +134,40 @@ pub fn read_managed_receipt(component: RuntimeComponent) -> Option<ManagedReceip
     serde_json::from_str(&raw).ok()
 }
 
+/// 校验回执中的 `executable_rel` 严格位于托管目录之内（拒绝绝对路径、`..` 与越界符号链接）
+pub fn resolve_confined_executable(root_dir: &Path, executable_rel: &str) -> Option<PathBuf> {
+    let rel_path = Path::new(executable_rel);
+    if executable_rel.trim().is_empty() || rel_path.is_absolute() {
+        return None;
+    }
+    if rel_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir))
+    {
+        return None;
+    }
+    let canon_root = fs::canonicalize(root_dir).ok()?;
+    let canon_candidate = fs::canonicalize(root_dir.join(rel_path)).ok()?;
+    if !canon_candidate.is_file() || !canon_candidate.starts_with(&canon_root) {
+        return None;
+    }
+    Some(canon_candidate)
+}
+
 pub fn find_managed_executable(component: RuntimeComponent) -> Option<PathBuf> {
     let dir = managed_component_dir(component);
     if !dir.is_dir() {
         return None;
     }
     if let Some(receipt) = read_managed_receipt(component) {
-        let candidate = dir.join(&receipt.executable_rel);
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Some(confined) = resolve_confined_executable(&dir, &receipt.executable_rel) {
+            return Some(confined);
         }
+        tracing::warn!(
+            "忽略越界或无效的托管回执路径 ({:?}): {}",
+            component,
+            receipt.executable_rel
+        );
     }
     let exe_names: &[&str] = match component {
         RuntimeComponent::Moonlight => &["Moonlight.exe"],
@@ -157,6 +200,32 @@ fn find_exe_recursive(dir: &Path, names: &[&str], max_depth: usize) -> Option<Pa
         }
     }
     None
+}
+
+/// 清理上次升级中断遗留的 `.stage-*`、`.old-*`、`.keep-cfg-*` 临时目录
+pub fn cleanup_stale_runtime_temp_dirs(root: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with(".stage-")
+            || name.starts_with(".old-")
+            || name.starts_with(".keep-cfg-")
+        {
+            if fs::remove_dir_all(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 /// 校验并应用可选的 GitHub 下载加速镜像前缀（仅允许 HTTPS 前缀，SHA-256 仍严格按官方 API 校验）
@@ -240,14 +309,20 @@ pub fn parse_sunshine_release_json(json_str: &str, msi: bool) -> AppResult<Relea
         .find(|a| {
             let l = a.name.to_ascii_lowercase();
             if msi {
-                (l.contains("windows") && l.contains("amd64") && l.ends_with(".msi"))
-                    || (l.contains("windows") && l.ends_with("installer.exe"))
+                // 仅匹配真正的 .msi 安装包，禁止误选 .exe 交给 msiexec
+                l.contains("windows") && l.contains("amd64") && l.ends_with(".msi")
             } else {
                 (l.contains("windows") && l.contains("amd64") && l.ends_with(".zip") && !l.contains("debug"))
                     || (l.contains("portable") && l.ends_with(".zip"))
             }
         })
-        .ok_or_else(|| AppError::NotFound("未在 Sunshine 最新版本中找到适配的 Windows x64 安装包".to_string()))?;
+        .ok_or_else(|| {
+            AppError::NotFound(if msi {
+                "未在 Sunshine 最新版本中找到 Windows AMD64 .msi 安装包".to_string()
+            } else {
+                "未在 Sunshine 最新版本中找到适配的 Windows x64 便携 ZIP".to_string()
+            })
+        })?;
 
     Ok(ReleaseAssetSpec {
         component: if msi {
@@ -285,15 +360,15 @@ pub fn parse_tailscale_manifest_json(
 ) -> AppResult<ReleaseAssetSpec> {
     let manifest: TsStableManifest = serde_json::from_str(json_str)
         .map_err(|e| AppError::Other(format!("解析 Tailscale 稳定版清单失败: {e}")))?;
-    if manifest.msis.amd64.trim().is_empty() {
-        return Err(AppError::NotFound("Tailscale 清单缺少 amd64 MSI".to_string()));
+    let filename = manifest.msis.amd64.trim().to_string();
+    if filename.is_empty() || !filename.to_ascii_lowercase().ends_with(".msi") {
+        return Err(AppError::NotFound("Tailscale 清单缺少有效的 amd64 .msi".to_string()));
     }
     let version = if !manifest.msis_version.is_empty() {
         manifest.msis_version
     } else {
         manifest.version
     };
-    let filename = manifest.msis.amd64.trim().to_string();
     Ok(ReleaseAssetSpec {
         component: RuntimeComponent::Tailscale,
         version: format!("v{version}"),
@@ -302,6 +377,67 @@ pub fn parse_tailscale_manifest_json(
         size_bytes: None,
         expected_sha256,
     })
+}
+
+/// 强制校验：所有可执行运行时组件在下载/安装前必须具备有效的官方 64 位 SHA-256 摘要（Fail-Closed）
+pub fn require_expected_sha256(spec: &ReleaseAssetSpec) -> AppResult<&str> {
+    let sha = spec
+        .expected_sha256
+        .as_deref()
+        .ok_or_else(|| {
+            AppError::Auth(format!(
+                "官方发布 {} ({}) 缺少 SHA-256 校验摘要，为确保安全拒绝下载与安装",
+                spec.asset_name, spec.version
+            ))
+        })?;
+    if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(AppError::Auth(format!(
+            "官方发布 {} 的 SHA-256 摘要格式无效，拒绝安装",
+            spec.asset_name
+        )));
+    }
+    Ok(sha)
+}
+
+/// 强制核验下载结果与声明大小、Content-Length 及官方 SHA-256 完全一致
+pub fn verify_downloaded_artifact(
+    spec: &ReleaseAssetSpec,
+    content_length: Option<u64>,
+    downloaded_bytes: u64,
+    actual_sha256: &str,
+) -> AppResult<()> {
+    let expected_sha = require_expected_sha256(spec)?;
+    if let Some(expected_size) = spec.size_bytes {
+        if let Some(cl) = content_length {
+            if cl != expected_size {
+                return Err(AppError::Auth(format!(
+                    "安装包 {} 的 Content-Length ({cl}) 与官方声明大小 ({expected_size}) 不一致",
+                    spec.asset_name
+                )));
+            }
+        }
+        if downloaded_bytes != expected_size {
+            return Err(AppError::Auth(format!(
+                "安装包 {} 实际下载大小 ({downloaded_bytes}) 与官方声明 ({expected_size}) 不一致",
+                spec.asset_name
+            )));
+        }
+    } else if let Some(cl) = content_length {
+        if downloaded_bytes != cl {
+            return Err(AppError::Auth(format!(
+                "安装包 {} 下载不完整（已下载 {downloaded_bytes} / 期望 {cl}）",
+                spec.asset_name
+            )));
+        }
+    }
+
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha) {
+        return Err(AppError::Auth(format!(
+            "安装包 {} SHA-256 校验失败（文件可能已损坏或被镜像篡改）！期望 {expected_sha}，实际 {actual_sha256}",
+            spec.asset_name
+        )));
+    }
+    Ok(())
 }
 
 fn build_http_client() -> AppResult<reqwest::Client> {
@@ -313,9 +449,12 @@ fn build_http_client() -> AppResult<reqwest::Client> {
         .map_err(AppError::Http)
 }
 
-pub async fn resolve_latest_release(component: RuntimeComponent) -> AppResult<ReleaseAssetSpec> {
+pub async fn resolve_latest_release(
+    component: RuntimeComponent,
+    require_digest: bool,
+) -> AppResult<ReleaseAssetSpec> {
     let http = build_http_client()?;
-    match component {
+    let spec = match component {
         RuntimeComponent::Moonlight => {
             let resp = http
                 .get("https://api.github.com/repos/moonlight-stream/moonlight-qt/releases/latest")
@@ -328,7 +467,7 @@ pub async fn resolve_latest_release(component: RuntimeComponent) -> AppResult<Re
                     resp.status()
                 )));
             }
-            parse_moonlight_release_json(&resp.text().await?)
+            parse_moonlight_release_json(&resp.text().await?)?
         }
         RuntimeComponent::Sunshine | RuntimeComponent::SunshineMsi => {
             let resp = http
@@ -345,7 +484,7 @@ pub async fn resolve_latest_release(component: RuntimeComponent) -> AppResult<Re
             parse_sunshine_release_json(
                 &resp.text().await?,
                 matches!(component, RuntimeComponent::SunshineMsi),
-            )
+            )?
         }
         RuntimeComponent::Tailscale => {
             let resp = http
@@ -360,9 +499,9 @@ pub async fn resolve_latest_release(component: RuntimeComponent) -> AppResult<Re
             }
             let manifest_text = resp.text().await?;
             let preliminary = parse_tailscale_manifest_json(&manifest_text, None)?;
-            // 从 Tailscale 官方源拉取精确 SHA-256 校验值
             let sha_url = format!("{}.sha256", preliminary.download_url);
-            let sha = match http.get(&sha_url).send().await {
+            let sha_resp = http.get(&sha_url).send().await;
+            let sha = match sha_resp {
                 Ok(r) if r.status().is_success() => {
                     let body = r.text().await.unwrap_or_default();
                     let first_tok = body.split_whitespace().next();
@@ -370,9 +509,19 @@ pub async fn resolve_latest_release(component: RuntimeComponent) -> AppResult<Re
                 }
                 _ => None,
             };
-            parse_tailscale_manifest_json(&manifest_text, sha)
+            if require_digest && sha.is_none() {
+                return Err(AppError::Auth(format!(
+                    "无法获取或解析 Tailscale 官方校验文件 ({sha_url})，拒绝安装"
+                )));
+            }
+            parse_tailscale_manifest_json(&manifest_text, sha)?
         }
+    };
+
+    if require_digest {
+        require_expected_sha256(&spec)?;
     }
+    Ok(spec)
 }
 
 /// 列出本地托管状态，并可选向官方源检查最新版本
@@ -391,7 +540,7 @@ pub async fn list_runtime_statuses(check_remote: bool) -> Vec<RuntimeComponentSt
         let managed_version = receipt.as_ref().map(|r| r.version.clone());
 
         let remote = if check_remote {
-            resolve_latest_release(comp).await.ok()
+            resolve_latest_release(comp, false).await.ok()
         } else {
             None
         };
@@ -423,13 +572,16 @@ fn emit_progress(app: Option<&AppHandle>, p: RuntimeDownloadProgress) {
     }
 }
 
-/// 流式下载文件、实时推送进度、计算并强制比对 SHA-256（拒绝被篡改或超大归档）
+/// 流式下载文件、实时推送进度、强制要求并核对官方 SHA-256 与声明大小（Fail-Closed）
 async fn download_and_verify(
     spec: &ReleaseAssetSpec,
     mirror_prefix: Option<&str>,
     dest_file: &Path,
     app: Option<&AppHandle>,
 ) -> AppResult<String> {
+    // 发起下载前先 fail-closed 检查必须有合法 SHA-256
+    require_expected_sha256(spec)?;
+
     let url = apply_github_mirror(&spec.download_url, mirror_prefix)?;
     let http = build_http_client()?;
 
@@ -455,10 +607,16 @@ async fn download_and_verify(
         )));
     }
 
-    let total_bytes = resp
-        .content_length()
-        .or(spec.size_bytes)
-        .unwrap_or(0);
+    let content_length = resp.content_length();
+    if let (Some(expected_size), Some(cl)) = (spec.size_bytes, content_length) {
+        if cl != expected_size {
+            return Err(AppError::Auth(format!(
+                "响应 Content-Length ({cl}) 与官方声明大小 ({expected_size}) 不匹配，已中止下载"
+            )));
+        }
+    }
+
+    let total_bytes = content_length.or(spec.size_bytes).unwrap_or(0);
     if total_bytes > MAX_ARCHIVE_BYTES {
         return Err(AppError::Transfer(format!(
             "安装包体积超出上限 ({} MB)",
@@ -489,7 +647,9 @@ async fn download_and_verify(
         file.write_all(&chunk)?;
         hasher.update(&chunk);
 
-        if downloaded - last_emit_bytes >= 256 * 1024 || (total_bytes > 0 && downloaded >= total_bytes) {
+        if downloaded - last_emit_bytes >= 256 * 1024
+            || (total_bytes > 0 && downloaded >= total_bytes)
+        {
             last_emit_bytes = downloaded;
             let pct = if total_bytes > 0 {
                 (downloaded as f32 / total_bytes as f32) * 100.0
@@ -529,18 +689,13 @@ async fn download_and_verify(
             bytes_downloaded: downloaded,
             total_bytes: total_bytes.max(downloaded),
             percent: 99.0,
-            message: "正在校验官方 SHA-256 指纹...".to_string(),
+            message: "正在校验官方 SHA-256 指纹与文件大小...".to_string(),
         },
     );
 
-    if let Some(expected) = &spec.expected_sha256 {
-        if !actual_sha.eq_ignore_ascii_case(expected) {
-            let _ = fs::remove_file(dest_file);
-            return Err(AppError::Auth(format!(
-                "安装包 {} SHA-256 校验失败（文件可能已损坏或被镜像篡改），已自动删除！期望 {expected}，实际 {actual_sha}",
-                spec.asset_name
-            )));
-        }
+    if let Err(e) = verify_downloaded_artifact(spec, content_length, downloaded, &actual_sha) {
+        let _ = fs::remove_file(dest_file);
+        return Err(e);
     }
 
     Ok(actual_sha)
@@ -559,7 +714,6 @@ pub fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> AppResult<()> {
         )));
     }
 
-    // 检测是否所有条目都位于同一个顶层目录中（例如 Sunshine/...）
     let mut single_root: Option<String> = None;
     let mut all_under_single_root = !archive.is_empty();
     for i in 0..archive.len() {
@@ -573,7 +727,10 @@ pub fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> AppResult<()> {
             )));
         };
         let mut comps = rel.components();
-        let first = comps.next().and_then(|c| c.as_os_str().to_str()).map(|s| s.to_string());
+        let first = comps
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .map(|s| s.to_string());
         let has_more = comps.next().is_some();
         match (&single_root, first) {
             (None, Some(f)) if has_more || entry.is_dir() => single_root = Some(f),
@@ -641,14 +798,93 @@ pub fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> AppResult<()> {
     Ok(())
 }
 
-/// 一键下载、校验并安装指定运行环境组件：
-/// - Moonlight / Sunshine：免管理员解压至 `%LOCALAPPDATA%\RhineLink\runtime\`（升级自动保留 Sunshine `config/`）
-/// - Tailscale / SunshineMsi：校验 SHA-256 后直接拉起 Windows Installer (`msiexec /i ... /qb`)
+fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// 原子切换托管目录（带失败回滚与配置保留）：
+/// 1. 若旧目录存在 `config/`，先复制到新 stage 目录（不破坏旧目录）；
+/// 2. 将旧目录 rename 至 `.old-<uuid>`；
+/// 3. 将 stage 目录 rename 至目标目录；若失败立即把 `.old` 回滚到目标目录；
+/// 4. 全部成功后再清理 `.old`。
+pub fn atomic_swap_runtime_dir(
+    stage_dir: &Path,
+    target_dir: &Path,
+    runtime_root: &Path,
+    comp_key: &str,
+) -> AppResult<()> {
+    if let Some(parent) = target_dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    // 保留现有配置：直接拷贝到新 stage 中，原目录完好无损
+    let existing_cfg = target_dir.join("config");
+    if existing_cfg.is_dir() {
+        let stage_cfg = stage_dir.join("config");
+        if stage_cfg.exists() {
+            let _ = fs::remove_dir_all(&stage_cfg);
+        }
+        copy_dir_recursive(&existing_cfg, &stage_cfg)?;
+    }
+
+    let backup_dir = runtime_root.join(format!(
+        ".old-{comp_key}-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let moved_old = if target_dir.exists() {
+        fs::rename(target_dir, &backup_dir).map_err(|e| {
+            AppError::Other(format!(
+                "无法切换旧版本目录（请先关闭正在运行的 {} 程序）: {e}",
+                comp_key
+            ))
+        })?;
+        true
+    } else {
+        false
+    };
+
+    if let Err(e) = fs::rename(stage_dir, target_dir) {
+        // 失败立即回滚旧目录
+        if moved_old && backup_dir.exists() {
+            let _ = fs::rename(&backup_dir, target_dir);
+        }
+        let _ = fs::remove_dir_all(stage_dir);
+        return Err(AppError::Other(format!(
+            "切换新版本目录失败，已自动回滚旧版本: {e}"
+        )));
+    }
+
+    if moved_old {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+
+    Ok(())
+}
+
+/// 一键下载、校验并安装指定运行环境组件（带组件级安装互斥锁与 Fail-Closed SHA-256 校验）
 pub async fn install_managed_component(
     component: RuntimeComponent,
     mirror_prefix: Option<&str>,
     app: Option<&AppHandle>,
 ) -> AppResult<ManagedReceipt> {
+    let lock = component_install_lock(component);
+    let _install_guard = lock.lock().await;
+
+    let root = runtime_root_dir();
+    cleanup_stale_runtime_temp_dirs(&root);
+
     let comp_key = component.as_str().to_string();
 
     emit_progress(
@@ -660,11 +896,11 @@ pub async fn install_managed_component(
             bytes_downloaded: 0,
             total_bytes: 0,
             percent: 0.0,
-            message: format!("正在获取 {} 最新官方发布信息...", component.display_name()),
+            message: format!("正在获取 {} 最新官方发布信息与 SHA-256...", component.display_name()),
         },
     );
 
-    let spec = match resolve_latest_release(component).await {
+    let spec = match resolve_latest_release(component, true).await {
         Ok(s) => s,
         Err(e) => {
             emit_progress(
@@ -683,7 +919,7 @@ pub async fn install_managed_component(
         }
     };
 
-    let downloads_dir = runtime_root_dir().join("downloads");
+    let downloads_dir = root.join("downloads");
     let archive_path = downloads_dir.join(format!(
         "{}-{}.part",
         component.as_str(),
@@ -725,7 +961,7 @@ pub async fn install_managed_component(
                 },
             );
 
-            let stage_dir = runtime_root_dir().join(format!(
+            let stage_dir = root.join(format!(
                 ".stage-{}-{}",
                 component.as_str(),
                 uuid::Uuid::new_v4().simple()
@@ -749,40 +985,37 @@ pub async fn install_managed_component(
                 return Err(e);
             }
 
-            let target_dir = managed_component_dir(component);
-            // 升级托管版 Sunshine 时保留原有 config 目录与证书
-            let saved_config_dir = runtime_root_dir().join(format!(
-                ".keep-cfg-{}",
-                uuid::Uuid::new_v4().simple()
-            ));
-            let existing_cfg = target_dir.join("config");
-            let preserved_cfg = existing_cfg.is_dir() && fs::rename(&existing_cfg, &saved_config_dir).is_ok();
-
-            if target_dir.exists() {
-                let _ = fs::remove_dir_all(&target_dir);
-            }
-            if let Some(parent) = target_dir.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::rename(&stage_dir, &target_dir)?;
-
-            if preserved_cfg {
-                let target_cfg = target_dir.join("config");
-                if target_cfg.exists() {
-                    let _ = fs::remove_dir_all(&target_cfg);
+            // 解压后先验证主程序存在于 stage 目录中，再执行原子替换（防止空包毁掉旧版）
+            let exe_names: &[&str] = match component {
+                RuntimeComponent::Moonlight => &["Moonlight.exe"],
+                _ => &["sunshine.exe", "Sunshine.exe"],
+            };
+            let staged_exe = match find_exe_recursive(&stage_dir, exe_names, 2) {
+                Some(p) => p,
+                None => {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    let err = AppError::NotFound(format!(
+                        "解压后的安装包 {} 中未找到主程序",
+                        spec.asset_name
+                    ));
+                    emit_progress(
+                        app,
+                        RuntimeDownloadProgress {
+                            component: comp_key,
+                            stage: "error".to_string(),
+                            version: Some(spec.version),
+                            bytes_downloaded: 0,
+                            total_bytes: 0,
+                            percent: 0.0,
+                            message: err.to_string(),
+                        },
+                    );
+                    return Err(err);
                 }
-                let _ = fs::rename(&saved_config_dir, &target_cfg);
-            }
-
-            let exe_path = find_managed_executable(component).ok_or_else(|| {
-                AppError::NotFound(format!(
-                    "解压完成但未在 {} 中找到主程序",
-                    target_dir.display()
-                ))
-            })?;
-            let rel_exe = exe_path
-                .strip_prefix(&target_dir)
-                .unwrap_or(&exe_path)
+            };
+            let rel_exe = staged_exe
+                .strip_prefix(&stage_dir)
+                .map_err(|_| AppError::Auth("主程序路径不在解压目录内".to_string()))?
                 .to_string_lossy()
                 .to_string();
 
@@ -795,9 +1028,30 @@ pub async fn install_managed_component(
                 installed_at: Utc::now().to_rfc3339(),
             };
             fs::write(
-                target_dir.join("managed.json"),
+                stage_dir.join("managed.json"),
                 serde_json::to_string_pretty(&receipt)?,
             )?;
+
+            let target_dir = managed_component_dir(component);
+            if let Err(e) = atomic_swap_runtime_dir(&stage_dir, &target_dir, &root, &comp_key) {
+                emit_progress(
+                    app,
+                    RuntimeDownloadProgress {
+                        component: comp_key,
+                        stage: "error".to_string(),
+                        version: Some(spec.version),
+                        bytes_downloaded: 0,
+                        total_bytes: 0,
+                        percent: 0.0,
+                        message: e.to_string(),
+                    },
+                );
+                return Err(e);
+            }
+
+            let final_exe = find_managed_executable(component).ok_or_else(|| {
+                AppError::NotFound(format!("切换完成后未能定位 {}", target_dir.display()))
+            })?;
 
             emit_progress(
                 app,
@@ -808,14 +1062,21 @@ pub async fn install_managed_component(
                     bytes_downloaded: spec.size_bytes.unwrap_or(0),
                     total_bytes: spec.size_bytes.unwrap_or(0),
                     percent: 100.0,
-                    message: format!("已就绪: {}", exe_path.display()),
+                    message: format!("已就绪: {}", final_exe.display()),
                 },
             );
 
             Ok(receipt)
         }
         RuntimeComponent::Tailscale | RuntimeComponent::SunshineMsi => {
-            // 将验证后的安装包重命名为 .msi，直接调用 msiexec.exe（Windows Installer 自动弹一次 UAC，不经 shell）
+            if !spec.asset_name.to_ascii_lowercase().ends_with(".msi") {
+                let _ = fs::remove_file(&archive_path);
+                return Err(AppError::InvalidInput(format!(
+                    "MSI 安装分支仅接受 .msi 文件，收到 {}",
+                    spec.asset_name
+                )));
+            }
+
             let msi_path = downloads_dir.join(&spec.asset_name);
             if msi_path.exists() {
                 let _ = fs::remove_file(&msi_path);
@@ -847,7 +1108,6 @@ pub async fn install_managed_component(
 
             let _ = fs::remove_file(&msi_path);
 
-            // 0 = 成功，3010 = 成功但建议重启
             let code = status.code().unwrap_or(-1);
             if code != 0 && code != 3010 {
                 let msg = format!("MSI 安装未完成或被取消（退出码 {code}）");
@@ -893,7 +1153,9 @@ pub async fn install_managed_component(
     }
 }
 
-pub fn remove_managed_component(component: RuntimeComponent) -> AppResult<()> {
+pub async fn remove_managed_component(component: RuntimeComponent) -> AppResult<()> {
+    let lock = component_install_lock(component);
+    let _guard = lock.lock().await;
     let dir = managed_component_dir(component);
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
@@ -901,7 +1163,7 @@ pub fn remove_managed_component(component: RuntimeComponent) -> AppResult<()> {
     Ok(())
 }
 
-/// 托管便携版 Sunshine 的用户态进程管理器（免安装 SYSTEM 服务即可在本机桌面直接串流）
+/// 托管便携版 Sunshine 的用户态进程管理器（单锁原子检查与启动，杜绝并发孤儿进程）
 #[derive(Default)]
 pub struct ManagedSunshineRunner {
     child: Mutex<Option<Child>>,
@@ -928,10 +1190,18 @@ impl ManagedSunshineRunner {
                 sunshine_exe.display()
             )));
         }
-        if self.is_running() {
-            let g = self.child.lock().unwrap();
-            return Ok(g.as_ref().map(|c| c.id()).unwrap_or(0));
+
+        // 在同一把锁内完成运行检查、spawn 与句柄存储，防止并发启动双进程
+        let mut guard = self.child.lock().unwrap();
+        if let Some(ref mut existing) = *guard {
+            match existing.try_wait() {
+                Ok(None) => return Ok(existing.id()),
+                _ => {
+                    *guard = None;
+                }
+            }
         }
+
         let work_dir = sunshine_exe.parent().unwrap_or_else(|| Path::new("."));
         let mut cmd = Command::new(sunshine_exe);
         cmd.current_dir(work_dir);
@@ -944,7 +1214,7 @@ impl ManagedSunshineRunner {
             .spawn()
             .map_err(|e| AppError::Sunshine(format!("启动便携托管版 Sunshine 失败: {e}")))?;
         let pid = child.id();
-        *self.child.lock().unwrap() = Some(child);
+        *guard = Some(child);
         tracing::info!("已启动便携托管版 Sunshine (PID {pid}): {}", sunshine_exe.display());
         Ok(pid)
     }
@@ -961,6 +1231,87 @@ impl ManagedSunshineRunner {
 mod tests {
     use super::*;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn fail_closed_when_sha256_missing_or_size_mismatch() {
+        let missing_digest = ReleaseAssetSpec {
+            component: RuntimeComponent::Moonlight,
+            version: "v6.2.0".to_string(),
+            asset_name: "MoonlightPortable-x64-6.2.0.zip".to_string(),
+            download_url: "https://github.com/a/b.zip".to_string(),
+            size_bytes: Some(100),
+            expected_sha256: None,
+        };
+        assert!(require_expected_sha256(&missing_digest).is_err());
+        assert!(verify_downloaded_artifact(&missing_digest, Some(100), 100, &"a".repeat(64)).is_err());
+
+        let valid_spec = ReleaseAssetSpec {
+            expected_sha256: Some("a".repeat(64)),
+            ..missing_digest
+        };
+        // 大小与 Content-Length 不一致必须失败
+        assert!(verify_downloaded_artifact(&valid_spec, Some(99), 100, &"a".repeat(64)).is_err());
+        assert!(verify_downloaded_artifact(&valid_spec, Some(100), 99, &"a".repeat(64)).is_err());
+        // 摘要不匹配必须失败
+        assert!(verify_downloaded_artifact(&valid_spec, Some(100), 100, &"b".repeat(64)).is_err());
+        // 全部一致才通过
+        assert!(verify_downloaded_artifact(&valid_spec, Some(100), 100, &"a".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn sunshine_msi_parser_rejects_exe_installers() {
+        let only_exe = r#"{
+          "tag_name": "v1.0",
+          "assets": [
+            {"name": "sunshine-windows-installer.exe", "size": 1000, "browser_download_url": "https://github.com/a/b.exe", "digest": "sha256:1d7fed8beecd5889dc7ff14cf9f42d6d38f37c3066c13c6c2a5f4e91847e0ccf"}
+          ]
+        }"#;
+        assert!(parse_sunshine_release_json(only_exe, true).is_err());
+    }
+
+    #[test]
+    fn receipt_executable_rel_cannot_escape_managed_dir() {
+        let base = std::env::temp_dir().join(format!("rl-confine-{}", uuid::Uuid::new_v4()));
+        let managed = base.join("sunshine");
+        fs::create_dir_all(&managed).unwrap();
+        let inside = managed.join("sunshine.exe");
+        let outside = base.join("evil.exe");
+        fs::write(&inside, "ok").unwrap();
+        fs::write(&outside, "evil").unwrap();
+
+        assert!(resolve_confined_executable(&managed, "sunshine.exe").is_some());
+        assert!(resolve_confined_executable(&managed, "../evil.exe").is_none());
+        assert!(resolve_confined_executable(&managed, outside.to_str().unwrap()).is_none());
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn atomic_upgrade_preserves_config_and_cleans_stale_dirs() {
+        let root = std::env::temp_dir().join(format!("rl-swap-{}", uuid::Uuid::new_v4()));
+        let target = root.join("sunshine");
+        let stage = root.join(".stage-sunshine-new");
+        fs::create_dir_all(target.join("config")).unwrap();
+        fs::write(target.join("sunshine.exe"), "old").unwrap();
+        fs::write(target.join("config").join("sunshine.conf"), "encoder = nvenc").unwrap();
+
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join("sunshine.exe"), "new").unwrap();
+
+        atomic_swap_runtime_dir(&stage, &target, &root, "sunshine").unwrap();
+        assert_eq!(fs::read_to_string(target.join("sunshine.exe")).unwrap(), "new");
+        assert_eq!(
+            fs::read_to_string(target.join("config").join("sunshine.conf")).unwrap(),
+            "encoder = nvenc"
+        );
+
+        // 遗留临时目录清理
+        fs::create_dir_all(root.join(".old-sunshine-leftover")).unwrap();
+        fs::create_dir_all(root.join(".stage-sunshine-leftover")).unwrap();
+        assert_eq!(cleanup_stale_runtime_temp_dirs(&root), 2);
+
+        let _ = fs::remove_dir_all(root);
+    }
 
     #[test]
     fn parses_real_moonlight_and_sunshine_and_tailscale_manifests() {
@@ -1003,12 +1354,10 @@ mod tests {
             apply_github_mirror("https://github.com/a/b.zip", Some("https://gh-proxy.com")).unwrap(),
             "https://gh-proxy.com/https://github.com/a/b.zip"
         );
-        // 非 GitHub URL 不走 GitHub 镜像
         assert_eq!(
             apply_github_mirror("https://pkgs.tailscale.com/stable/a.msi", Some("https://gh-proxy.com")).unwrap(),
             "https://pkgs.tailscale.com/stable/a.msi"
         );
-        // 拒绝明文 HTTP 或带空格的镜像注入
         assert!(apply_github_mirror("https://github.com/a/b.zip", Some("http://evil.com")).is_err());
         assert!(apply_github_mirror("https://github.com/a/b.zip", Some("https://a.com bad")).is_err());
     }
@@ -1018,7 +1367,6 @@ mod tests {
         let base = std::env::temp_dir().join(format!("rl-zip-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&base).unwrap();
 
-        // 1. 带单一顶层目录的合法 ZIP 应自动拍平
         let good_zip = base.join("good.zip");
         {
             let mut zw = zip::ZipWriter::new(File::create(&good_zip).unwrap());
@@ -1035,7 +1383,6 @@ mod tests {
         assert!(out_good.join("sunshine.exe").is_file());
         assert!(out_good.join("config").join("sunshine.conf").is_file());
 
-        // 2. 含 ../ 路径穿越的恶意 ZIP 必须拒绝
         let evil_zip = base.join("evil.zip");
         {
             let mut zw = zip::ZipWriter::new(File::create(&evil_zip).unwrap());

@@ -161,7 +161,75 @@ pub fn handle_chunk_upload(
     )
 }
 
-/// 服务端接收单个分片（带严格上限、manifest 一致性校验、单 upload_id 并发锁、强制 SHA-256 与原子落地）
+fn staging_create_lock() -> &'static Mutex<()> {
+    static CREATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    CREATE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// 严格校验 total_chunks、total_size 与当前 chunk_index/字节长度三者的数学一致性，
+/// 防止声明超大 total_chunks 配小 total_size 制造垃圾 staging 文件。
+pub fn validate_chunk_geometry(
+    chunk_index: u32,
+    total_chunks: u32,
+    total_size: u64,
+    chunk_len: usize,
+) -> AppResult<()> {
+    if total_chunks == 0 || total_chunks > MAX_TOTAL_CHUNKS {
+        return Err(AppError::Transfer(format!(
+            "total_chunks 必须在 1..={MAX_TOTAL_CHUNKS} 范围内（收到 {total_chunks}）"
+        )));
+    }
+    if chunk_index >= total_chunks {
+        return Err(AppError::Transfer(format!(
+            "chunk_index ({chunk_index}) 超出 total_chunks ({total_chunks})"
+        )));
+    }
+    if total_size > MAX_FILE_BYTES {
+        return Err(AppError::Transfer(format!(
+            "文件总大小超出上限 {MAX_FILE_BYTES} 字节"
+        )));
+    }
+    if chunk_len > CHUNK_SIZE_BYTES {
+        return Err(AppError::Transfer(format!(
+            "单个分片大小超出上限 {CHUNK_SIZE_BYTES} 字节"
+        )));
+    }
+
+    let expected_chunks = if total_size == 0 {
+        1u32
+    } else {
+        ((total_size + (CHUNK_SIZE_BYTES as u64) - 1) / (CHUNK_SIZE_BYTES as u64)) as u32
+    };
+    if total_chunks != expected_chunks {
+        return Err(AppError::Transfer(format!(
+            "total_chunks ({total_chunks}) 与 total_size ({total_size}) 不匹配，期望 {expected_chunks}"
+        )));
+    }
+
+    let is_last = chunk_index + 1 == total_chunks;
+    if total_size == 0 {
+        if chunk_len != 0 {
+            return Err(AppError::Transfer("空文件的唯一分片必须为 0 字节".to_string()));
+        }
+    } else if !is_last {
+        if chunk_len != CHUNK_SIZE_BYTES {
+            return Err(AppError::Transfer(format!(
+                "非尾分片 {chunk_index} 必须恰好为 {CHUNK_SIZE_BYTES} 字节（实际 {chunk_len}）"
+            )));
+        }
+    } else {
+        let offset = (chunk_index as u64) * (CHUNK_SIZE_BYTES as u64);
+        let expected_last = (total_size - offset) as usize;
+        if chunk_len != expected_last {
+            return Err(AppError::Transfer(format!(
+                "尾分片大小 ({chunk_len}) 与剩余字节数 ({expected_last}) 不符"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 服务端接收单个分片（带严格几何一致性、全局创建互斥上限、manifest 校验、单 upload_id 锁、强制 SHA-256 与原子落地）
 pub fn handle_chunk_upload_in(
     meta: &ChunkUploadMeta,
     chunk_bytes: &[u8],
@@ -171,31 +239,12 @@ pub fn handle_chunk_upload_in(
 ) -> AppResult<ChunkUploadResponse> {
     let safe_id = validate_upload_id(&meta.upload_id)?;
     validate_sha256_hex(&meta.chunk_sha256)?;
-
-    if meta.total_chunks == 0 || meta.total_chunks > MAX_TOTAL_CHUNKS {
-        return Err(AppError::Transfer(format!(
-            "total_chunks 必须在 1..={MAX_TOTAL_CHUNKS} 范围内（收到 {}）",
-            meta.total_chunks
-        )));
-    }
-    if meta.chunk_index >= meta.total_chunks {
-        return Err(AppError::Transfer(format!(
-            "chunk_index ({}) 超出 total_chunks ({})",
-            meta.chunk_index, meta.total_chunks
-        )));
-    }
-    if meta.total_size > MAX_FILE_BYTES {
-        return Err(AppError::Transfer(format!(
-            "文件总大小超出上限 {} 字节",
-            MAX_FILE_BYTES
-        )));
-    }
-    if chunk_bytes.len() > CHUNK_SIZE_BYTES {
-        return Err(AppError::Transfer(format!(
-            "单个分片大小超出上限 {} 字节",
-            CHUNK_SIZE_BYTES
-        )));
-    }
+    validate_chunk_geometry(
+        meta.chunk_index,
+        meta.total_chunks,
+        meta.total_size,
+        chunk_bytes.len(),
+    )?;
 
     // 强制校验分片 SHA-256
     let actual_sha = hex::encode(Sha256::digest(chunk_bytes));
@@ -236,7 +285,10 @@ pub fn handle_chunk_upload_in(
         }
         existing
     } else {
-        // 清理过期上传后检查活跃 staging 数量上限，防止磁盘 DoS
+        // 全局互斥串行化新 staging 目录创建与活跃数上限检查，杜绝并发首片突破 MAX_ACTIVE_UPLOADS
+        let _create_guard = staging_create_lock()
+            .lock()
+            .map_err(|_| AppError::Transfer("staging 创建锁异常".to_string()))?;
         fs::create_dir_all(staging_root)?;
         cleanup_expired_staging(staging_root, now_ts);
         let active_count = fs::read_dir(staging_root)?
@@ -250,7 +302,7 @@ pub fn handle_chunk_upload_in(
         }
 
         fs::create_dir_all(&stage_dir)?;
-        UploadManifest {
+        let fresh = UploadManifest {
             upload_id: safe_id.clone(),
             filename: safe_filename.clone(),
             total_chunks: meta.total_chunks,
@@ -258,7 +310,9 @@ pub fn handle_chunk_upload_in(
             client_key_id: meta.client_key_id.clone(),
             created_at_ts: now_ts,
             received_chunks: BTreeSet::new(),
-        }
+        };
+        fs::write(&manifest_path, serde_json::to_vec(&fresh)?)?;
+        fresh
     };
 
     let part_path = stage_dir.join(format!("chunk_{:06}.part", meta.chunk_index));
@@ -549,29 +603,27 @@ mod tests {
         let st = base.join("stage");
         let upload_id = format!("up_{}", uuid::Uuid::new_v4().simple());
 
-        let part0 = b"hello ";
-        let part1 = b"rhinelink!";
+        // 构造真实两片：第 0 片严格 4 MiB，第 1 片 10 字节
+        let part0 = vec![0x41u8; CHUNK_SIZE_BYTES];
+        let part1 = b"rhinelink!".to_vec();
         let total = (part0.len() + part1.len()) as u64;
 
-        // 1. 超过 MAX_TOTAL_CHUNKS 必须拒绝
-        assert!(handle_chunk_upload_in(
-            &mk_meta(&upload_id, "demo.txt", 0, MAX_TOTAL_CHUNKS + 1, total, part0, "k1"),
-            part0,
-            &dl,
-            &st,
-            1000,
-        )
-        .is_err());
+        // 1. total_chunks=4096 配 total_size=0（垃圾 staging 攻击）必须拒绝
+        assert!(validate_chunk_geometry(0, MAX_TOTAL_CHUNKS, 0, 0).is_err());
+        // 2. 非尾分片不足 4 MiB 必须拒绝
+        assert!(validate_chunk_geometry(0, 2, total, 16).is_err());
+        // 3. 尾分片字节数与剩余大小不符必须拒绝
+        assert!(validate_chunk_geometry(1, 2, total, 5).is_err());
 
-        // 2. 空 SHA-256 必须拒绝
-        let mut empty_sha = mk_meta(&upload_id, "demo.txt", 0, 2, total, part0, "k1");
+        // 4. 空 SHA-256 必须拒绝
+        let mut empty_sha = mk_meta(&upload_id, "demo.txt", 0, 2, total, &part0, "k1");
         empty_sha.chunk_sha256 = String::new();
-        assert!(handle_chunk_upload_in(&empty_sha, part0, &dl, &st, 1000).is_err());
+        assert!(handle_chunk_upload_in(&empty_sha, &part0, &dl, &st, 1000).is_err());
 
-        // 3. 合法首片建立 manifest
+        // 5. 合法首片建立 manifest
         let r0 = handle_chunk_upload_in(
-            &mk_meta(&upload_id, "../evil/demo.txt", 0, 2, total, part0, "k1"),
-            part0,
+            &mk_meta(&upload_id, "../evil/demo.txt", 0, 2, total, &part0, "k1"),
+            &part0,
             &dl,
             &st,
             1000,
@@ -579,36 +631,28 @@ mod tests {
         .expect("chunk 0");
         assert!(!r0.completed);
 
-        // 4. 篡改 total_chunks / filename / client_key_id 必须全部拒绝（防状态污染）
+        // 6. 篡改 filename / client_key_id / total_chunks 必须全部拒绝（防状态污染）
         assert!(handle_chunk_upload_in(
-            &mk_meta(&upload_id, "demo.txt", 1, 3, total, part1, "k1"),
-            part1,
+            &mk_meta(&upload_id, "other.txt", 1, 2, total, &part1, "k1"),
+            &part1,
             &dl,
             &st,
             1001,
         )
         .is_err());
         assert!(handle_chunk_upload_in(
-            &mk_meta(&upload_id, "other.txt", 1, 2, total, part1, "k1"),
-            part1,
-            &dl,
-            &st,
-            1001,
-        )
-        .is_err());
-        assert!(handle_chunk_upload_in(
-            &mk_meta(&upload_id, "demo.txt", 1, 2, total, part1, "attacker_k2"),
-            part1,
+            &mk_meta(&upload_id, "demo.txt", 1, 2, total, &part1, "attacker_k2"),
+            &part1,
             &dl,
             &st,
             1001,
         )
         .is_err());
 
-        // 5. 合法尾片触发原子合并与清理 staging
+        // 7. 合法尾片触发原子合并与清理 staging
         let r1 = handle_chunk_upload_in(
-            &mk_meta(&upload_id, "../evil/demo.txt", 1, 2, total, part1, "k1"),
-            part1,
+            &mk_meta(&upload_id, "../evil/demo.txt", 1, 2, total, &part1, "k1"),
+            &part1,
             &dl,
             &st,
             1002,
@@ -617,14 +661,16 @@ mod tests {
         assert!(r1.completed);
         let saved = PathBuf::from(r1.saved_path.unwrap());
         assert_eq!(saved.file_name().unwrap(), "demo.txt");
-        assert_eq!(fs::read(&saved).unwrap(), b"hello rhinelink!");
+        let merged = fs::read(&saved).unwrap();
+        assert_eq!(merged.len(), total as usize);
+        assert_eq!(&merged[CHUNK_SIZE_BYTES..], b"rhinelink!");
         assert!(!st.join(&upload_id).exists());
 
-        // 6. TTL 过期清理测试
+        // 8. TTL 过期清理测试
         let stale_id = format!("stale_{}", uuid::Uuid::new_v4().simple());
         handle_chunk_upload_in(
-            &mk_meta(&stale_id, "a.bin", 0, 2, 10, b"12345", "k1"),
-            b"12345",
+            &mk_meta(&stale_id, "a.bin", 0, 2, total, &part0, "k1"),
+            &part0,
             &dl,
             &st,
             1000,

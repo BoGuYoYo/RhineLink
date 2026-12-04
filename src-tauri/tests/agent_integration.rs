@@ -1,7 +1,10 @@
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use rhinelink_lib::agent::auth::{DeviceIdentity, NonceReplayGuard};
-use rhinelink_lib::agent::routes::{build_router, resolve_trust_request, AgentState};
+use rhinelink_lib::agent::routes::{
+    build_router, resolve_trust_request, AgentState, MAX_CONCURRENT_DOWNLOADS,
+    MAX_CONCURRENT_UPLOADS,
+};
 use rhinelink_lib::agent::server::AgentServerController;
 use rhinelink_lib::agent::ws::WsMessage;
 use rhinelink_lib::client::agent_client::AgentClient;
@@ -14,7 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -26,6 +29,8 @@ fn make_state(cfg: AppConfig, host_id: Arc<DeviceIdentity>) -> AgentState {
         replay_guard: Arc::new(NonceReplayGuard::default()),
         pending_trusts: Arc::new(RwLock::new(HashMap::new())),
         trust_rate_limit: Arc::new(RwLock::new(HashMap::new())),
+        download_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
+        upload_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
         ws_tx,
         clipboard: ClipboardSyncHandle::new(None),
         app_handle: None,
@@ -40,7 +45,6 @@ async fn agent_security_boundaries_end_to_end() {
 
     let mut cfg = AppConfig::default();
     cfg.host.download_dir = tmp_dl.to_string_lossy().to_string();
-    cfg.host.expose_device_fingerprint = false;
     cfg.trusted_clients.push(TrustedPeer {
         key_id: client_id.key_id.clone(),
         name: "Test-Client".to_string(),
@@ -64,23 +68,10 @@ async fn agent_security_boundaries_end_to_end() {
 
     let http = reqwest::Client::new();
     let empty = BTreeMap::new();
+    let agent_client = AgentClient::new(client_id.clone());
 
-    // 1. 未互信 /v1/hello 不暴露 GPU / MAC / Sunshine 状态
-    let untrusted_hello: serde_json::Value = http
-        .get(format!("http://{addr}/v1/hello"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(untrusted_hello["trusted"], false);
-    assert!(untrusted_hello["mac_address"].is_null());
-    assert!(untrusted_hello["gpu_name"].is_null());
-    assert_eq!(untrusted_hello["sunshine_ready"], false);
-
-    // 2. 已互信 /v1/hello 返回 trusted=true
-    let trusted_hello: serde_json::Value = http
+    // 1. 即便公开 /v1/hello 伪造传入已互信的 key_id，未签名也绝不返回设备指纹或 trusted=true
+    let spoofed_hello: serde_json::Value = http
         .get(format!("http://{addr}/v1/hello?key_id={}", client_id.key_id))
         .send()
         .await
@@ -88,9 +79,23 @@ async fn agent_security_boundaries_end_to_end() {
         .json()
         .await
         .unwrap();
-    assert_eq!(trusted_hello["trusted"], true);
+    assert_eq!(spoofed_hello["trusted"], false);
+    assert!(spoofed_hello["mac_address"].is_null());
+    assert!(spoofed_hello["gpu_name"].is_null());
+    assert_eq!(spoofed_hello["sunshine_ready"], false);
 
-    // 3. 未签名请求返回 401
+    // 2. /v1/hello-authed 未签名必须返回 401；通过真 Ed25519 签名返回 trusted=true
+    let unauthed_hello = http
+        .get(format!("http://{addr}/v1/hello-authed"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthed_hello.status().as_u16(), 401);
+
+    let verified_hello = agent_client.hello("127.0.0.1", addr.port()).await.unwrap();
+    assert!(verified_hello.trusted);
+
+    // 3. 未签名请求受保护接口返回 401
     let unauthed = http
         .get(format!("http://{addr}/v1/displays"))
         .send()
@@ -98,7 +103,17 @@ async fn agent_security_boundaries_end_to_end() {
         .unwrap();
     assert_eq!(unauthed.status().as_u16(), 401);
 
-    // 4. 下载 query 篡改必须返回 401
+    // 4. 恶意 output_name 换行注入与未知显示器名必须返回 400
+    assert!(agent_client
+        .select_display("127.0.0.1", addr.port(), "\\\\.\\DISPLAY1\nupnp = enabled")
+        .await
+        .is_err());
+    assert!(agent_client
+        .select_display("127.0.0.1", addr.port(), "\\\\.\\FAKE_DISPLAY_99")
+        .await
+        .is_err());
+
+    // 5. 下载 query 篡改必须返回 401
     let dl_sig = client_id.sign_request("GET", "/v1/files/download?path=a.txt", &empty, &[]);
     let tampered_dl = http
         .get(format!("http://{addr}/v1/files/download?path=b.txt"))
@@ -111,7 +126,7 @@ async fn agent_security_boundaries_end_to_end() {
         .unwrap();
     assert_eq!(tampered_dl.status().as_u16(), 401);
 
-    // 5. 缺少必填上传头（拒绝静默默认值）返回 400
+    // 6. 缺少必填上传头（拒绝静默默认值）返回 400
     let missing_hdr_sig = client_id.sign_request("POST", "/v1/files/upload", &empty, b"abc");
     let bad_upload = http
         .post(format!("http://{addr}/v1/files/upload"))
@@ -125,8 +140,7 @@ async fn agent_security_boundaries_end_to_end() {
         .unwrap();
     assert_eq!(bad_upload.status().as_u16(), 400);
 
-    // 6. 合法分片上传通过 AgentClient 完整签名并落地
-    let agent_client = AgentClient::new(client_id.clone());
+    // 7. 合法分片上传通过 AgentClient 完整签名并落地
     let payload = b"hello-secure-upload".to_vec();
     let sha = hex::encode(Sha256::digest(&payload));
     let up_res = agent_client
@@ -147,14 +161,54 @@ async fn agent_security_boundaries_end_to_end() {
     let saved_path = up_res.saved_path.unwrap();
     assert_eq!(std::fs::read(&saved_path).unwrap(), payload);
 
-    // 7. 签名下载同一文件成功
+    // 8. 流式完整下载与 HTTP Range 分段下载 (206 / 416)
     let downloaded = agent_client
         .download_file("127.0.0.1", addr.port(), &saved_path)
         .await
-        .expect("signed download");
+        .expect("signed streaming download");
     assert_eq!(downloaded, payload);
 
-    // 8. 恶意 WebSocket 连续发 5 条非法 JSON 后，服务端主动断开连接
+    let dl_path_q = format!(
+        "/v1/files/download?path={}",
+        rhinelink_lib::client::agent_client::url_encode_simple(&saved_path)
+    );
+    let range_sig = client_id.sign_request("GET", &dl_path_q, &empty, &[]);
+    let range_resp = http
+        .get(format!("http://{addr}{dl_path_q}"))
+        .header("Range", "bytes=0-4")
+        .header("X-RL-Key", &range_sig.key_id)
+        .header("X-RL-Ts", range_sig.ts.to_string())
+        .header("X-RL-Nonce", &range_sig.nonce)
+        .header("X-RL-Sig", &range_sig.sig)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range_resp.status().as_u16(), 206);
+    assert_eq!(
+        range_resp
+            .headers()
+            .get("content-range")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "bytes 0-4/19"
+    );
+    assert_eq!(range_resp.bytes().await.unwrap().as_ref(), b"hello");
+
+    let bad_range_sig = client_id.sign_request("GET", &dl_path_q, &empty, &[]);
+    let bad_range_resp = http
+        .get(format!("http://{addr}{dl_path_q}"))
+        .header("Range", "bytes=999-1000")
+        .header("X-RL-Key", &bad_range_sig.key_id)
+        .header("X-RL-Ts", bad_range_sig.ts.to_string())
+        .header("X-RL-Nonce", &bad_range_sig.nonce)
+        .header("X-RL-Sig", &bad_range_sig.sig)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_range_resp.status().as_u16(), 416);
+
+    // 9. 恶意 WebSocket 连续发 5 条非法 JSON 后，服务端主动断开连接
     let ws_url = agent_client.signed_ws_url("127.0.0.1", addr.port());
     let (mut ws, _) = connect_async(&ws_url).await.expect("ws connect");
     for _ in 0..6 {
@@ -195,7 +249,6 @@ async fn trust_request_validation_request_id_and_rate_limit() {
     let http = reqwest::Client::new();
     let new_client = DeviceIdentity::generate();
 
-    // 1. 伪造 key_id 与公钥不匹配必须 400
     let bad = http
         .post(format!("http://{addr}/v1/trust/request"))
         .json(&serde_json::json!({
@@ -208,7 +261,6 @@ async fn trust_request_validation_request_id_and_rate_limit() {
         .unwrap();
     assert_eq!(bad.status().as_u16(), 400);
 
-    // 2. 合法请求返回 request_id，通过 request_id 批准生效
     let ok = http
         .post(format!("http://{addr}/v1/trust/request"))
         .json(&serde_json::json!({
@@ -223,12 +275,9 @@ async fn trust_request_validation_request_id_and_rate_limit() {
     let body: serde_json::Value = ok.json().await.unwrap();
     let req_id = body["request_id"].as_str().unwrap();
 
-    // 仅传 key_id 不能替代 request_id 批准
     assert!(resolve_trust_request(&state, &new_client.key_id, true).is_err());
-    // 传正确 request_id 批准（不写生产路径前仅验证 remove+config 逻辑：在单独状态中可审批）
     assert!(state.pending_trusts.read().unwrap().contains_key(req_id));
 
-    // 3. 同一 IP 超过 5 次触发 429 限流（前面已有 2 次）
     for _ in 0..3 {
         let _ = http
             .post(format!("http://{addr}/v1/trust/request"))
@@ -266,7 +315,6 @@ async fn agent_server_stop_releases_port_before_restart() {
         .expect("first start");
     assert!(ctrl.is_running());
 
-    // 连续在同一端口重启 3 次，确认 stop() 彻底等待旧任务退出且无端口占用竞态
     for _ in 0..3 {
         let rebound = ctrl
             .start_on_addr(first_addr, state.clone())
