@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
-const MAX_ARCHIVE_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB 下载上限
+const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB 下载上限（兼容最新 Tailscale MSI）
 const MAX_EXTRACTED_BYTES: u64 = 600 * 1024 * 1024; // 600 MiB 解压防炸弹上限
 const MAX_EXTRACTED_FILES: usize = 5000;
 const USER_AGENT: &str = "RhineLink-RuntimeManager/0.1";
@@ -128,10 +128,117 @@ pub fn managed_component_dir(component: RuntimeComponent) -> PathBuf {
     }
 }
 
+/// All-in-One 离线安装包内嵌的运行环境目录：`<exe_dir>\bundled-runtime`
+pub fn bundled_runtime_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    for candidate in [
+        exe_dir.join("bundled-runtime"),
+        exe_dir.join("resources").join("bundled-runtime"),
+    ] {
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn bundled_component_dir(component: RuntimeComponent) -> Option<PathBuf> {
+    let root = bundled_runtime_dir()?;
+    let sub = match component {
+        RuntimeComponent::Moonlight => root.join("moonlight"),
+        RuntimeComponent::Sunshine | RuntimeComponent::SunshineMsi => root.join("sunshine"),
+        RuntimeComponent::Tailscale => root.join("installers"),
+    };
+    if sub.is_dir() { Some(sub) } else { None }
+}
+
+pub fn find_bundled_executable_in(bundle_root: &Path, component: RuntimeComponent) -> Option<PathBuf> {
+    let dir = match component {
+        RuntimeComponent::Moonlight => bundle_root.join("moonlight"),
+        RuntimeComponent::Sunshine | RuntimeComponent::SunshineMsi => bundle_root.join("sunshine"),
+        RuntimeComponent::Tailscale => return None,
+    };
+    if !dir.is_dir() {
+        return None;
+    }
+    if let Ok(raw) = fs::read_to_string(dir.join("managed.json")) {
+        if let Ok(receipt) = serde_json::from_str::<ManagedReceipt>(&raw) {
+            if let Some(confined) = resolve_confined_executable(&dir, &receipt.executable_rel) {
+                return Some(confined);
+            }
+        }
+    }
+    let exe_names: &[&str] = match component {
+        RuntimeComponent::Moonlight => &["Moonlight.exe"],
+        _ => &["sunshine.exe", "Sunshine.exe"],
+    };
+    find_exe_recursive(&dir, exe_names, 2)
+}
+
+pub fn find_bundled_executable(component: RuntimeComponent) -> Option<PathBuf> {
+    let root = bundled_runtime_dir()?;
+    find_bundled_executable_in(&root, component)
+}
+
+pub fn read_bundled_receipt(component: RuntimeComponent) -> Option<ManagedReceipt> {
+    let dir = bundled_component_dir(component)?;
+    let raw = fs::read_to_string(dir.join("managed.json")).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// 查找并校验离线内嵌的 Tailscale MSI（严格按 BUNDLE_MANIFEST.json 中的 SHA-256 核验）
+pub fn find_verified_bundled_tailscale_msi(
+    bundle_root: &Path,
+) -> Option<(PathBuf, String, String)> {
+    let manifest_raw = fs::read_to_string(bundle_root.join("BUNDLE_MANIFEST.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).ok()?;
+    let rel = manifest.pointer("/tailscale/bundled_rel")?.as_str()?;
+    let expected_sha = manifest.pointer("/tailscale/sha256")?.as_str()?;
+    let version = manifest
+        .pointer("/tailscale/version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("bundled")
+        .to_string();
+
+    let msi_path = resolve_confined_executable(bundle_root, rel)?;
+    if !msi_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|n| n.to_ascii_lowercase().ends_with(".msi"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+
+    // 校验离线 MSI 的实际 SHA-256 与清单一致（Fail-Closed）
+    let mut f = File::open(&msi_path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = io::Read::read(&mut f, &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_sha = hex::encode(hasher.finalize());
+    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+        tracing::warn!("离线内嵌 Tailscale MSI SHA-256 不匹配，已拒绝使用");
+        return None;
+    }
+
+    Some((msi_path, version, actual_sha))
+}
+
 pub fn read_managed_receipt(component: RuntimeComponent) -> Option<ManagedReceipt> {
     let p = managed_component_dir(component).join("managed.json");
-    let raw = fs::read_to_string(p).ok()?;
-    serde_json::from_str(&raw).ok()
+    if let Ok(raw) = fs::read_to_string(p) {
+        if let Ok(r) = serde_json::from_str(&raw) {
+            return Some(r);
+        }
+    }
+    read_bundled_receipt(component)
 }
 
 /// 校验回执中的 `executable_rel` 严格位于托管目录之内（拒绝绝对路径、`..` 与越界符号链接）
@@ -535,7 +642,7 @@ pub async fn list_runtime_statuses(check_remote: bool) -> Vec<RuntimeComponentSt
 
     for comp in components {
         let receipt = read_managed_receipt(comp);
-        let exe = find_managed_executable(comp);
+        let exe = find_managed_executable(comp).or_else(|| find_bundled_executable(comp));
         let managed_installed = exe.is_some();
         let managed_version = receipt.as_ref().map(|r| r.version.clone());
 
@@ -886,6 +993,78 @@ pub async fn install_managed_component(
     cleanup_stale_runtime_temp_dirs(&root);
 
     let comp_key = component.as_str().to_string();
+
+    // 方案 B 离线优先：若是 Tailscale 且安装包已内嵌通过 SHA-256 校验的离线 MSI，直接离线静默安装
+    if matches!(component, RuntimeComponent::Tailscale) {
+        if let Some(bundle_root) = bundled_runtime_dir() {
+            if let Some((bundled_msi, version, sha256)) =
+                find_verified_bundled_tailscale_msi(&bundle_root)
+            {
+                emit_progress(
+                    app,
+                    RuntimeDownloadProgress {
+                        component: comp_key.clone(),
+                        stage: "installing".to_string(),
+                        version: Some(version.clone()),
+                        bytes_downloaded: 1,
+                        total_bytes: 1,
+                        percent: 95.0,
+                        message: "已通过离线安装包 SHA-256 校验，正在启动内嵌 Tailscale MSI（请确认 UAC）..."
+                            .to_string(),
+                    },
+                );
+                let msi_arg = bundled_msi.to_string_lossy().to_string();
+                let status = tokio::task::spawn_blocking(move || {
+                    Command::new("msiexec")
+                        .args(["/i", &msi_arg, "/qb", "/norestart"])
+                        .status()
+                })
+                .await
+                .map_err(|e| AppError::Other(format!("等待离线 MSI 安装任务异常: {e}")))?
+                .map_err(|e| AppError::Other(format!("启动 msiexec.exe 失败: {e}")))?;
+
+                let code = status.code().unwrap_or(-1);
+                if code != 0 && code != 3010 {
+                    let msg = format!("离线 Tailscale MSI 安装未完成或被取消（退出码 {code}）");
+                    emit_progress(
+                        app,
+                        RuntimeDownloadProgress {
+                            component: comp_key,
+                            stage: "error".to_string(),
+                            version: Some(version),
+                            bytes_downloaded: 0,
+                            total_bytes: 0,
+                            percent: 0.0,
+                            message: msg.clone(),
+                        },
+                    );
+                    return Err(AppError::Other(msg));
+                }
+
+                let receipt = ManagedReceipt {
+                    component: comp_key.clone(),
+                    version: version.clone(),
+                    asset_name: "tailscale-setup-amd64.msi".to_string(),
+                    sha256,
+                    executable_rel: String::new(),
+                    installed_at: Utc::now().to_rfc3339(),
+                };
+                emit_progress(
+                    app,
+                    RuntimeDownloadProgress {
+                        component: comp_key,
+                        stage: "done".to_string(),
+                        version: Some(version),
+                        bytes_downloaded: 1,
+                        total_bytes: 1,
+                        percent: 100.0,
+                        message: "离线内嵌 Tailscale MSI 安装完成".to_string(),
+                    },
+                );
+                return Ok(receipt);
+            }
+        }
+    }
 
     emit_progress(
         app,
@@ -1396,5 +1575,41 @@ mod tests {
         assert!(!base.join("escaped.exe").exists());
 
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn bundled_runtime_detection_and_offline_msi_sha256_verification() {
+        let root = std::env::temp_dir().join(format!("rl-bundle-{}", uuid::Uuid::new_v4()));
+        let ml = root.join("moonlight");
+        let inst = root.join("installers");
+        fs::create_dir_all(&ml).unwrap();
+        fs::create_dir_all(&inst).unwrap();
+        fs::write(ml.join("Moonlight.exe"), b"MZ").unwrap();
+
+        let msi_bytes = b"dummy-tailscale-msi-payload";
+        let msi_sha = hex::encode(Sha256::digest(msi_bytes));
+        fs::write(inst.join("tailscale-setup-amd64.msi"), msi_bytes).unwrap();
+        fs::write(
+            root.join("BUNDLE_MANIFEST.json"),
+            serde_json::json!({
+                "tailscale": {
+                    "version": "v1.106.4",
+                    "bundled_rel": "installers/tailscale-setup-amd64.msi",
+                    "sha256": msi_sha
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(find_bundled_executable_in(&root, RuntimeComponent::Moonlight).is_some());
+        let verified = find_verified_bundled_tailscale_msi(&root).expect("msi verified");
+        assert_eq!(verified.1, "v1.106.4");
+
+        // 篡改离线 MSI 内容后必须 fail-closed 拒绝
+        fs::write(inst.join("tailscale-setup-amd64.msi"), b"tampered").unwrap();
+        assert!(find_verified_bundled_tailscale_msi(&root).is_none());
+
+        let _ = fs::remove_dir_all(root);
     }
 }

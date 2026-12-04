@@ -37,13 +37,15 @@
       "icons/icon.ico"
     ],
     "resources": [
-      "../THIRD_PARTY_LICENSES.md"
+      "../THIRD_PARTY_LICENSES.md",
+      "bundled-runtime/**/*"
     ],
     "windows": {
       "nsis": {
         "displayLanguageSelector": false,
         "languages": ["SimpChinese", "English"],
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "installerHooks": "nsis/hooks.nsh"
       }
     }
   }

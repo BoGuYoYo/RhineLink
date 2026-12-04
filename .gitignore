@@ -8,6 +8,8 @@ dist/
 src-tauri/target/
 src-tauri/gen/
 src-tauri/.cargo/config.toml
+src-tauri/bundled-runtime/*
+!src-tauri/bundled-runtime/README.txt
 
 # Sensitive local artifacts & OS files
 *.seed

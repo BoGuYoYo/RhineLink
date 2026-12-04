@@ -115,6 +115,7 @@ export interface ToolInfo {
   source:
     | "configured"
     | "managed_runtime"
+    | "bundled_runtime"
     | "registry"
     | "default_path"
     | "path_env"

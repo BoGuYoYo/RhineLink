@@ -39,8 +39,8 @@ cargo test
 cd ..
 npm run tauri dev
 
-# 构建内嵌前端的 Release 可执行程序 / NSIS 安装包
-npx tauri build --no-bundle
+# 构建 All-in-One 离线整合 NSIS 安装包（内置 Moonlight 便携版 + Sunshine 便携版 + Tailscale MSI）
+powershell -ExecutionPolicy Bypass -File scripts/prepare-offline-bundle.ps1
 npm run tauri build
 ```
 

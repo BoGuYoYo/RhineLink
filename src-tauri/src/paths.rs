@@ -1,5 +1,5 @@
 use crate::config::ToolPathsConfig;
-use crate::runtime::{find_managed_executable, RuntimeComponent};
+use crate::runtime::{find_bundled_executable, find_managed_executable, RuntimeComponent};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 pub enum PathSource {
     Configured,
     ManagedRuntime,
+    BundledRuntime,
     Registry,
     DefaultPath,
     PathEnv,
@@ -94,20 +95,27 @@ fn detect_tool(
     download_url: &str,
 ) -> ToolInfo {
     let managed_exe = find_managed_executable(component);
+    let bundled_exe = find_bundled_executable(component);
 
-    // 1. 用户手动配置路径（如果指向托管目录则同时标为 managed）
+    // 1. 用户手动配置路径（如果指向托管或内嵌离线目录则同时标为 managed）
     if !configured.trim().is_empty() && Path::new(configured).is_file() {
         let is_managed = managed_exe
             .as_ref()
             .map(|m| m == Path::new(configured))
             .unwrap_or(false);
+        let is_bundled = bundled_exe
+            .as_ref()
+            .map(|b| b == Path::new(configured))
+            .unwrap_or(false);
         return ToolInfo {
             name: name.to_string(),
             found: true,
-            managed: is_managed,
+            managed: is_managed || is_bundled,
             path: Some(configured.to_string()),
             source: if is_managed {
                 PathSource::ManagedRuntime
+            } else if is_bundled {
+                PathSource::BundledRuntime
             } else {
                 PathSource::Configured
             },
@@ -116,7 +124,7 @@ fn detect_tool(
         };
     }
 
-    // 2. RhineLink 内置托管运行环境 (%LOCALAPPDATA%\RhineLink\runtime\)
+    // 2. RhineLink 在线升级托管目录 (%LOCALAPPDATA%\RhineLink\runtime\)
     if let Some(found) = managed_exe {
         return ToolInfo {
             name: name.to_string(),
@@ -124,6 +132,19 @@ fn detect_tool(
             managed: true,
             path: Some(found.to_string_lossy().to_string()),
             source: PathSource::ManagedRuntime,
+            winget_id: winget_id.to_string(),
+            download_url: download_url.to_string(),
+        };
+    }
+
+    // 3. All-in-One 离线安装包内嵌目录 (<exe_dir>\bundled-runtime\)
+    if let Some(found) = bundled_exe {
+        return ToolInfo {
+            name: name.to_string(),
+            found: true,
+            managed: true,
+            path: Some(found.to_string_lossy().to_string()),
+            source: PathSource::BundledRuntime,
             winget_id: winget_id.to_string(),
             download_url: download_url.to_string(),
         };

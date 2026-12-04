@@ -253,7 +253,11 @@ export function SetupWizard() {
                                   : "bg-rhine-emerald/15 text-rhine-emerald"
                               }`}
                             >
-                              {info.managed ? "内置托管" : "系统已装"}
+                              {info.source === "bundled_runtime"
+                                ? "内置离线版"
+                                : info.managed
+                                ? "内置托管"
+                                : "系统已装"}
                             </span>
                           )}
                         </div>
