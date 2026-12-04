@@ -116,7 +116,33 @@ export function HostSettings() {
           </div>
         </div>
         <div className="rounded-xl border border-obsidian-700 bg-obsidian-900 p-4">
-          <div className="text-xs text-slate-400">Sunshine 服务状态</div>
+          <div className="flex items-center justify-between text-xs text-slate-400">
+            <span>Sunshine 运行状态</span>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await api.toggleManagedSunshine(
+                    !(hostInfo?.sunshine_service.running ?? false)
+                  );
+                  await refreshHostInfo();
+                  pushToast(
+                    "success",
+                    hostInfo?.sunshine_service.running
+                      ? "已停止便携托管版 Sunshine"
+                      : "已以用户态启动便携版 Sunshine"
+                  );
+                } catch (err) {
+                  pushToast("error", String(err));
+                }
+              }}
+              className="text-[11px] text-rhine-cyan hover:underline"
+            >
+              {hostInfo?.sunshine_service.running
+                ? "停止便携进程"
+                : "用户态启动便携版"}
+            </button>
+          </div>
           <div className="mt-1.5 text-sm font-semibold text-slate-100">
             {hostInfo?.sunshine_service.state_text ?? "检测中"}
           </div>

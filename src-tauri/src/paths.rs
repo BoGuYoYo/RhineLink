@@ -1,4 +1,5 @@
 use crate::config::ToolPathsConfig;
+use crate::runtime::{find_managed_executable, RuntimeComponent};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -6,6 +7,7 @@ use std::path::{Path, PathBuf};
 #[serde(rename_all = "snake_case")]
 pub enum PathSource {
     Configured,
+    ManagedRuntime,
     Registry,
     DefaultPath,
     PathEnv,
@@ -16,6 +18,7 @@ pub enum PathSource {
 pub struct ToolInfo {
     pub name: String,
     pub found: bool,
+    pub managed: bool,
     pub path: Option<String>,
     pub source: PathSource,
     pub winget_id: String,
@@ -39,6 +42,7 @@ pub fn detect_all_tools(configured: &ToolPathsConfig) -> DetectedTools {
     DetectedTools {
         tailscale: detect_tool(
             "Tailscale",
+            RuntimeComponent::Tailscale,
             &configured.tailscale,
             &["Tailscale"],
             &[
@@ -51,6 +55,7 @@ pub fn detect_all_tools(configured: &ToolPathsConfig) -> DetectedTools {
         ),
         sunshine: detect_tool(
             "Sunshine",
+            RuntimeComponent::Sunshine,
             &configured.sunshine,
             &["Sunshine"],
             &[
@@ -59,10 +64,11 @@ pub fn detect_all_tools(configured: &ToolPathsConfig) -> DetectedTools {
             ],
             "sunshine.exe",
             "LizardByte.Sunshine",
-            "https://github.com/LizardByte/Sunshine/releases",
+            "https://github.com/SunshineStream/Sunshine/releases",
         ),
         moonlight: detect_tool(
             "Moonlight",
+            RuntimeComponent::Moonlight,
             &configured.moonlight,
             &["Moonlight"],
             &[
@@ -76,8 +82,10 @@ pub fn detect_all_tools(configured: &ToolPathsConfig) -> DetectedTools {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detect_tool(
     name: &str,
+    component: RuntimeComponent,
     configured: &str,
     reg_keywords: &[&str],
     defaults: &[&str],
@@ -85,23 +93,48 @@ fn detect_tool(
     winget_id: &str,
     download_url: &str,
 ) -> ToolInfo {
-    // 1. 用户配置路径
+    let managed_exe = find_managed_executable(component);
+
+    // 1. 用户手动配置路径（如果指向托管目录则同时标为 managed）
     if !configured.trim().is_empty() && Path::new(configured).is_file() {
+        let is_managed = managed_exe
+            .as_ref()
+            .map(|m| m == Path::new(configured))
+            .unwrap_or(false);
         return ToolInfo {
             name: name.to_string(),
             found: true,
+            managed: is_managed,
             path: Some(configured.to_string()),
-            source: PathSource::Configured,
+            source: if is_managed {
+                PathSource::ManagedRuntime
+            } else {
+                PathSource::Configured
+            },
             winget_id: winget_id.to_string(),
             download_url: download_url.to_string(),
         };
     }
 
-    // 2. 注册表卸载项
+    // 2. RhineLink 内置托管运行环境 (%LOCALAPPDATA%\RhineLink\runtime\)
+    if let Some(found) = managed_exe {
+        return ToolInfo {
+            name: name.to_string(),
+            found: true,
+            managed: true,
+            path: Some(found.to_string_lossy().to_string()),
+            source: PathSource::ManagedRuntime,
+            winget_id: winget_id.to_string(),
+            download_url: download_url.to_string(),
+        };
+    }
+
+    // 3. 注册表卸载项
     if let Some(found) = search_registry_uninstall(reg_keywords, exe_name) {
         return ToolInfo {
             name: name.to_string(),
             found: true,
+            managed: false,
             path: Some(found.to_string_lossy().to_string()),
             source: PathSource::Registry,
             winget_id: winget_id.to_string(),
@@ -109,12 +142,13 @@ fn detect_tool(
         };
     }
 
-    // 3. 常见默认路径
+    // 4. 常见默认路径
     for candidate in defaults {
         if Path::new(candidate).is_file() {
             return ToolInfo {
                 name: name.to_string(),
                 found: true,
+                managed: false,
                 path: Some((*candidate).to_string()),
                 source: PathSource::DefaultPath,
                 winget_id: winget_id.to_string(),
@@ -123,11 +157,12 @@ fn detect_tool(
         }
     }
 
-    // 4. PATH 环境变量
+    // 5. PATH 环境变量
     if let Some(found) = search_in_path(exe_name) {
         return ToolInfo {
             name: name.to_string(),
             found: true,
+            managed: false,
             path: Some(found.to_string_lossy().to_string()),
             source: PathSource::PathEnv,
             winget_id: winget_id.to_string(),
@@ -138,6 +173,7 @@ fn detect_tool(
     ToolInfo {
         name: name.to_string(),
         found: false,
+        managed: false,
         path: None,
         source: PathSource::Missing,
         winget_id: winget_id.to_string(),

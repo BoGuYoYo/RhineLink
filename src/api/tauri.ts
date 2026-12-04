@@ -98,6 +98,7 @@ export interface AppConfig {
   log_level: string;
   hotkey: string;
   onboarding_completed: boolean;
+  github_mirror: string;
   paths: ToolPathsConfig;
   host: HostConfig;
   client: ClientConfig;
@@ -109,10 +110,60 @@ export interface AppConfig {
 export interface ToolInfo {
   name: string;
   found: boolean;
+  managed: boolean;
   path: string | null;
-  source: "configured" | "registry" | "default_path" | "path_env" | "missing";
+  source:
+    | "configured"
+    | "managed_runtime"
+    | "registry"
+    | "default_path"
+    | "path_env"
+    | "missing";
   winget_id: string;
   download_url: string;
+}
+
+export type RuntimeComponent =
+  | "moonlight"
+  | "sunshine"
+  | "sunshine_msi"
+  | "tailscale";
+
+export interface ManagedReceipt {
+  component: string;
+  version: string;
+  asset_name: string;
+  sha256: string;
+  executable_rel: string;
+  installed_at: string;
+}
+
+export interface RuntimeComponentStatus {
+  component: RuntimeComponent;
+  display_name: string;
+  managed_installed: boolean;
+  managed_version: string | null;
+  managed_exe_path: string | null;
+  latest_version: string | null;
+  latest_size_bytes: number | null;
+  update_available: boolean;
+}
+
+export interface RuntimeDownloadProgress {
+  component: string;
+  stage:
+    | "resolving"
+    | "downloading"
+    | "verifying"
+    | "extracting"
+    | "installing"
+    | "done"
+    | "error";
+  version: string | null;
+  bytes_downloaded: number;
+  total_bytes: number;
+  percent: number;
+  message: string;
 }
 
 export interface DetectedTools {
@@ -294,6 +345,22 @@ export const api = {
   detectTools: () => invoke<DetectedTools>("detect_tools"),
   installDependencyWinget: (wingetId: string) =>
     invoke<void>("install_dependency_winget", { wingetId }),
+  getRuntimeDir: () => invoke<string>("get_runtime_dir"),
+  getRuntimeStatuses: (checkRemote = false) =>
+    invoke<RuntimeComponentStatus[]>("get_runtime_statuses", { checkRemote }),
+  installRuntimeComponent: (component: RuntimeComponent, mirror?: string) =>
+    invoke<ManagedReceipt>("install_runtime_component_cmd", {
+      component,
+      mirror: mirror || null,
+    }),
+  installAllMissingRuntimes: (mirror?: string) =>
+    invoke<string[]>("install_all_missing_runtimes_cmd", {
+      mirror: mirror || null,
+    }),
+  removeRuntimeComponent: (component: RuntimeComponent) =>
+    invoke<void>("remove_runtime_component_cmd", { component }),
+  toggleManagedSunshine: (start: boolean) =>
+    invoke<HostRuntimeInfo>("toggle_managed_sunshine_cmd", { start }),
   refreshTailscaleDevices: () =>
     invoke<TailscaleSnapshot>("refresh_tailscale_devices"),
   pingDevice: (targetIp: string) =>

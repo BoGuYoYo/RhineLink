@@ -4,6 +4,7 @@ import { X } from "lucide-react";
 import {
   api,
   type PendingTrustRequest,
+  type RuntimeDownloadProgress,
   type SessionSnapshot,
   type TailscaleSnapshot,
   type TransferProgress,
@@ -28,6 +29,7 @@ function AppShell() {
     applyTailscaleSnapshot,
     applySessionSnapshot,
     upsertTransferProgress,
+    applyRuntimeProgress,
     pushPendingTrust,
     toggleHost,
     hostInfo,
@@ -44,6 +46,7 @@ function AppShell() {
       api.onEvent<TailscaleSnapshot>("devices://updated", applyTailscaleSnapshot),
       api.onEvent<SessionSnapshot>("session://state", applySessionSnapshot),
       api.onEvent<TransferProgress>("transfer://progress", upsertTransferProgress),
+      api.onEvent<RuntimeDownloadProgress>("runtime://progress", applyRuntimeProgress),
       api.onEvent<PendingTrustRequest>("agent://trust-request", pushPendingTrust),
       api.onEvent<string>("tray://navigate", (path) => navigate(path)),
       api.onEvent<void>("tray://toggle-host", () => {

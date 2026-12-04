@@ -119,6 +119,9 @@ pub struct AppConfig {
     pub hotkey: String,
     #[serde(default)]
     pub onboarding_completed: bool,
+    /// 可选的 GitHub Releases 下载加速镜像前缀（仅允许 HTTPS，下载后仍按官方 SHA-256 严格校验）
+    #[serde(default)]
+    pub github_mirror: String,
     #[serde(default)]
     pub paths: ToolPathsConfig,
     #[serde(default)]
@@ -180,6 +183,7 @@ impl Default for AppConfig {
             log_level: default_log_level(),
             hotkey: default_hotkey(),
             onboarding_completed: false,
+            github_mirror: String::new(),
             paths: ToolPathsConfig::default(),
             host: HostConfig::default(),
             client: ClientConfig::default(),

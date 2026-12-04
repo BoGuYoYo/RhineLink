@@ -41,29 +41,57 @@ pub fn query_sunshine_service() -> SunshineServiceStatus {
     let out = Command::new("sc")
         .args(["query", "SunshineService"])
         .output();
-    match out {
-        Ok(o) if o.status.success() => {
+    if let Ok(o) = out {
+        if o.status.success() {
             let text = String::from_utf8_lossy(&o.stdout).to_string();
             let running = text.contains("RUNNING");
-            let state_text = if running {
-                "运行中".to_string()
-            } else if text.contains("STOPPED") {
-                "已停止".to_string()
-            } else {
-                "状态未知".to_string()
-            };
-            SunshineServiceStatus {
-                installed: true,
-                running,
-                state_text,
+            if running {
+                return SunshineServiceStatus {
+                    installed: true,
+                    running: true,
+                    state_text: "系统服务运行中".to_string(),
+                };
             }
+            if is_sunshine_process_running() {
+                return SunshineServiceStatus {
+                    installed: true,
+                    running: true,
+                    state_text: "用户态进程运行中".to_string(),
+                };
+            }
+            return SunshineServiceStatus {
+                installed: true,
+                running: false,
+                state_text: if text.contains("STOPPED") {
+                    "系统服务已停止".to_string()
+                } else {
+                    "状态未知".to_string()
+                },
+            };
         }
-        _ => SunshineServiceStatus {
+    }
+
+    if is_sunshine_process_running() {
+        SunshineServiceStatus {
+            installed: true,
+            running: true,
+            state_text: "便携托管运行中".to_string(),
+        }
+    } else {
+        SunshineServiceStatus {
             installed: false,
             running: false,
-            state_text: "未安装服务".to_string(),
-        },
+            state_text: "未运行（便携版可免管理员直接启动）".to_string(),
+        }
     }
+}
+
+fn is_sunshine_process_running() -> bool {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    sys.processes()
+        .values()
+        .any(|p| p.name().to_string_lossy().eq_ignore_ascii_case("sunshine.exe"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,13 +133,20 @@ pub async fn initialize_sunshine_host(
         password: password.clone(),
     })?;
 
-    // 3. 写入推荐的 sunshine.conf 并重启服务
+    let has_service = query_sunshine_service().installed
+        && Command::new("sc")
+            .args(["query", "SunshineService"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+    // 3. 写入推荐的 sunshine.conf（系统服务版自动重启服务，便携托管版直接用户态写入免提权）
     let conf_path = sunshine_config_dir(sunshine_exe).join("sunshine.conf");
     let updates = build_recommended_conf(adapter_name, output_name);
     run_or_elevate(&ElevatedTask::WriteSunshineConf {
         conf_path: conf_path.to_string_lossy().to_string(),
         updates,
-        restart_service: true,
+        restart_service: has_service,
     })?;
 
     // 4. 收紧防火墙，仅允许 Tailscale CGNAT (100.64.0.0/10)

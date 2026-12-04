@@ -16,10 +16,12 @@
 
 ## 快速开始
 
-### 1. 环境准备
-1. 本机安装并登录 **Tailscale**（程序支持注册表与默认路径自动探测，无需手动配置 PATH）。
-2. 控制端安装 **Moonlight Qt 6.x**；被控端安装 **Sunshine**（首次引导向导和诊断页均提供白名单 `winget` 一键安装）。
-3. 若被控端装有 Parsec / MuMu / GameViewer 等虚拟显卡，请在「被控端 Host」页点击 **一键初始化 Sunshine**，自动锁定物理独立显卡并收紧防火墙。
+### 1. 环境准备（免单独去官网下载）
+- 首次打开 RhineLink，在引导向导中点击 **「一键配置全部缺失环境」** 即可自动完成：
+  - **Moonlight 便携版**与 **Sunshine 便携版**：自动从官方 GitHub Releases 拉取、强制校验官方 SHA-256 指纹、防 Zip-Slip 安全解压到 `%LOCALAPPDATA%\RhineLink\runtime\`（无需管理员权限，后续升级自动保留 Sunshine `config/`）。
+  - **Tailscale 官方稳定版**：自动从 `pkgs.tailscale.com` 拉取 amd64 MSI + `.sha256` 校验并拉起静默安装（仅需确认一次 UAC）。
+  - 如果本机已预先安装过系统版三件套，RhineLink 会自动复用，也可在「系统设置 → 内置运行环境托管下载器」中随时切换或检查更新（支持可选 HTTPS GitHub 下载加速镜像）。
+- 若被控端装有 Parsec / MuMu / GameViewer 等虚拟显卡，请在「被控端 Host」页点击 **一键初始化 Sunshine**，自动锁定物理独立显卡并收紧防火墙。
 
 ### 2. 开发与测试
 ```powershell

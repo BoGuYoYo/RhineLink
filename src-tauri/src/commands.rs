@@ -13,6 +13,11 @@ use crate::error::{AppError, AppResult};
 use crate::moonlight::session::{SessionManager, SessionSnapshot};
 use crate::paths::{detect_all_tools, sunshine_config_dir, DetectedTools};
 use crate::profiles::{recommend_for_link, Profile, ProfileOverrides, ProfileRecommendation};
+use crate::runtime::{
+    find_managed_executable, install_managed_component, list_runtime_statuses,
+    remove_managed_component, runtime_root_dir, ManagedReceipt, ManagedSunshineRunner,
+    RuntimeComponent, RuntimeComponentStatus,
+};
 use crate::sunshine::api::{SunshineApp, SunshineClient, SunshinePairedClient};
 use crate::sunshine::apps::sync_rhinelink_apps;
 use crate::sunshine::conf::build_recommended_conf;
@@ -41,6 +46,7 @@ pub struct AppRuntimeState {
     pub agent_client: AgentClient,
     pub session: Arc<SessionManager>,
     pub clipboard: Arc<ClipboardSyncHandle>,
+    pub managed_sunshine: Arc<ManagedSunshineRunner>,
     pub last_tailscale: Arc<RwLock<Option<TailscaleSnapshot>>>,
 }
 
@@ -103,6 +109,207 @@ pub fn detect_tools(state: State<'_, AppRuntimeState>) -> AppResult<DetectedTool
 pub fn install_dependency_winget(winget_id: String) -> AppResult<()> {
     let safe_id = validate_winget_id(&winget_id)?;
     launch_winget_install(safe_id)
+}
+
+#[tauri::command]
+pub fn get_runtime_dir() -> String {
+    runtime_root_dir().to_string_lossy().to_string()
+}
+
+#[tauri::command]
+pub async fn get_runtime_statuses(check_remote: bool) -> AppResult<Vec<RuntimeComponentStatus>> {
+    Ok(list_runtime_statuses(check_remote).await)
+}
+
+#[tauri::command]
+pub async fn install_runtime_component_cmd(
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+    component: RuntimeComponent,
+    mirror: Option<String>,
+) -> AppResult<ManagedReceipt> {
+    let effective_mirror = mirror.or_else(|| {
+        let m = state.config.read().unwrap().github_mirror.clone();
+        if m.trim().is_empty() { None } else { Some(m) }
+    });
+
+    // 若即将更新托管版 Sunshine，先停止正在运行的便携进程以免占用 exe 文件锁
+    if matches!(component, RuntimeComponent::Sunshine) {
+        state.managed_sunshine.stop();
+    }
+
+    let receipt = install_managed_component(component, effective_mirror.as_deref(), Some(&app)).await?;
+
+    // 安装完成后自动同步 config.paths，使其立刻生效
+    {
+        let mut cfg = state.config.write().unwrap();
+        match component {
+            RuntimeComponent::Moonlight => {
+                if let Some(p) = find_managed_executable(RuntimeComponent::Moonlight) {
+                    cfg.paths.moonlight = p.to_string_lossy().to_string();
+                }
+            }
+            RuntimeComponent::Sunshine => {
+                if let Some(p) = find_managed_executable(RuntimeComponent::Sunshine) {
+                    cfg.paths.sunshine = p.to_string_lossy().to_string();
+                }
+            }
+            RuntimeComponent::SunshineMsi => {
+                cfg.paths.sunshine.clear();
+                let det = detect_all_tools(&cfg.paths);
+                if let Some(p) = det.sunshine.path {
+                    cfg.paths.sunshine = p;
+                }
+            }
+            RuntimeComponent::Tailscale => {
+                cfg.paths.tailscale.clear();
+                let det = detect_all_tools(&cfg.paths);
+                if let Some(p) = det.tailscale.path {
+                    cfg.paths.tailscale = p;
+                }
+            }
+        }
+        save_config(&cfg)?;
+    }
+
+    Ok(receipt)
+}
+
+#[tauri::command]
+pub async fn install_all_missing_runtimes_cmd(
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+    mirror: Option<String>,
+) -> AppResult<Vec<String>> {
+    let effective_mirror = mirror.or_else(|| {
+        let m = state.config.read().unwrap().github_mirror.clone();
+        if m.trim().is_empty() { None } else { Some(m) }
+    });
+
+    let detected = {
+        let cfg = state.config.read().unwrap();
+        detect_all_tools(&cfg.paths)
+    };
+
+    let mut installed = Vec::new();
+
+    // 1. 并发下载便携版 Moonlight 与 Sunshine（均无需管理员权限）
+    let need_ml = !detected.moonlight.found;
+    let need_ss = !detected.sunshine.found;
+
+    let ml_fut = async {
+        if need_ml {
+            Some(
+                install_managed_component(
+                    RuntimeComponent::Moonlight,
+                    effective_mirror.as_deref(),
+                    Some(&app),
+                )
+                .await,
+            )
+        } else {
+            None
+        }
+    };
+    let ss_fut = async {
+        if need_ss {
+            Some(
+                install_managed_component(
+                    RuntimeComponent::Sunshine,
+                    effective_mirror.as_deref(),
+                    Some(&app),
+                )
+                .await,
+            )
+        } else {
+            None
+        }
+    };
+
+    let (ml_res, ss_res) = tokio::join!(ml_fut, ss_fut);
+    if let Some(res) = ml_res {
+        res?;
+        installed.push("Moonlight".to_string());
+    }
+    if let Some(res) = ss_res {
+        res?;
+        installed.push("Sunshine".to_string());
+    }
+
+    // 2. 若系统未装 Tailscale，拉起官方 MSI 静默安装（仅一次 UAC）
+    if !detected.tailscale.found {
+        install_managed_component(
+            RuntimeComponent::Tailscale,
+            effective_mirror.as_deref(),
+            Some(&app),
+        )
+        .await?;
+        installed.push("Tailscale".to_string());
+    }
+
+    // 刷新并保存探测路径
+    {
+        let mut cfg = state.config.write().unwrap();
+        let fresh = detect_all_tools(&cfg.paths);
+        if let Some(p) = fresh.moonlight.path {
+            cfg.paths.moonlight = p;
+        }
+        if let Some(p) = fresh.sunshine.path {
+            cfg.paths.sunshine = p;
+        }
+        if let Some(p) = fresh.tailscale.path {
+            cfg.paths.tailscale = p;
+        }
+        save_config(&cfg)?;
+    }
+
+    Ok(installed)
+}
+
+#[tauri::command]
+pub fn remove_runtime_component_cmd(
+    state: State<'_, AppRuntimeState>,
+    component: RuntimeComponent,
+) -> AppResult<()> {
+    if matches!(component, RuntimeComponent::Sunshine) {
+        state.managed_sunshine.stop();
+    }
+    remove_managed_component(component)?;
+    let mut cfg = state.config.write().unwrap();
+    let root = runtime_root_dir();
+    match component {
+        RuntimeComponent::Moonlight => {
+            if PathBuf::from(&cfg.paths.moonlight).starts_with(&root) {
+                cfg.paths.moonlight.clear();
+            }
+        }
+        RuntimeComponent::Sunshine | RuntimeComponent::SunshineMsi => {
+            if PathBuf::from(&cfg.paths.sunshine).starts_with(&root) {
+                cfg.paths.sunshine.clear();
+            }
+        }
+        RuntimeComponent::Tailscale => {}
+    }
+    save_config(&cfg)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn toggle_managed_sunshine_cmd(
+    state: State<'_, AppRuntimeState>,
+    start: bool,
+) -> AppResult<HostRuntimeInfo> {
+    if start {
+        let exe = {
+            let cfg = state.config.read().unwrap();
+            detect_all_tools(&cfg.paths).sunshine.path
+        }
+        .ok_or_else(|| AppError::Sunshine("未找到 Sunshine，请先下载内置托管版或安装系统版".to_string()))?;
+        state.managed_sunshine.start(PathBuf::from(exe).as_path())?;
+    } else {
+        state.managed_sunshine.stop();
+    }
+    get_host_runtime_info(state)
 }
 
 #[tauri::command]

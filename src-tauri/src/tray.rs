@@ -48,6 +48,9 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                 let _ = app.emit("tray://navigate", "/diagnostics");
             }
             "quit" => {
+                if let Some(rt) = app.try_state::<crate::commands::AppRuntimeState>() {
+                    rt.managed_sunshine.stop();
+                }
                 app.exit(0);
             }
             _ => {}

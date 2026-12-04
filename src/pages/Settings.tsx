@@ -1,7 +1,13 @@
 import { useEffect, useState } from "react";
 import { disable as disableAutostart, enable as enableAutostart } from "@tauri-apps/plugin-autostart";
-import { Copy, RefreshCw, Save, ShieldCheck } from "lucide-react";
-import { isTauriRuntime, type AppConfig } from "@/api/tauri";
+import { Copy, Download, PackageCheck, RefreshCw, Save, ShieldCheck, Trash2 } from "lucide-react";
+import {
+  api,
+  isTauriRuntime,
+  type AppConfig,
+  type RuntimeComponent,
+  type RuntimeComponentStatus,
+} from "@/api/tauri";
 import { useAppStore } from "@/stores/appStore";
 
 const ACL_TEMPLATE = `{
@@ -21,14 +27,75 @@ const ACL_TEMPLATE = `{
 }`;
 
 export function Settings() {
-  const { config, saveConfig, refreshTools, pushToast } = useAppStore();
+  const { config, runtimeProgress, saveConfig, refreshTools, pushToast } =
+    useAppStore();
   const [draft, setDraft] = useState<AppConfig | null>(config);
+  const [runtimeDir, setRuntimeDir] = useState("");
+  const [runtimes, setRuntimes] = useState<RuntimeComponentStatus[]>([]);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [busyComp, setBusyComp] = useState<string | null>(null);
 
   useEffect(() => {
     setDraft(config);
   }, [config]);
 
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    api.getRuntimeDir().then(setRuntimeDir).catch(() => {});
+    api.getRuntimeStatuses(false).then(setRuntimes).catch(() => {});
+  }, []);
+
   if (!draft) return null;
+
+  const handleCheckRuntimeUpdates = async () => {
+    setCheckingUpdates(true);
+    try {
+      const list = await api.getRuntimeStatuses(true);
+      setRuntimes(list);
+      pushToast("info", "已刷新官方最新版本信息");
+    } catch (err) {
+      pushToast("error", `检查版本失败: ${String(err)}`);
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  const handleInstallRuntime = async (comp: RuntimeComponent) => {
+    setBusyComp(comp);
+    try {
+      const receipt = await api.installRuntimeComponent(
+        comp,
+        draft.github_mirror || undefined
+      );
+      await refreshTools();
+      const updatedCfg = await api.getConfig();
+      setDraft(updatedCfg);
+      const list = await api.getRuntimeStatuses(false);
+      setRuntimes(list);
+      pushToast("success", `已下载并校验 ${receipt.asset_name} (${receipt.version})`);
+    } catch (err) {
+      pushToast("error", String(err));
+    } finally {
+      setBusyComp(null);
+    }
+  };
+
+  const handleRemoveRuntime = async (comp: RuntimeComponent) => {
+    setBusyComp(comp);
+    try {
+      await api.removeRuntimeComponent(comp);
+      await refreshTools();
+      const updatedCfg = await api.getConfig();
+      setDraft(updatedCfg);
+      const list = await api.getRuntimeStatuses(false);
+      setRuntimes(list);
+      pushToast("info", "已移除该内置托管组件，已回退检测系统安装版本");
+    } catch (err) {
+      pushToast("error", String(err));
+    } finally {
+      setBusyComp(null);
+    }
+  };
 
   const handleSave = async () => {
     if (isTauriRuntime()) {
@@ -156,6 +223,145 @@ export function Settings() {
           <span className="text-slate-500">
             唤出热键：<code className="font-mono text-rhine-cyan">{draft.hotkey}</code>
           </span>
+        </div>
+      </div>
+
+      {/* Managed Runtime Manager */}
+      <div className="rounded-xl border border-obsidian-700 bg-obsidian-900 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+            <PackageCheck className="h-4 w-4 text-rhine-amber" />
+            内置运行环境托管下载器（免单独去官网下载）
+          </div>
+          <button
+            type="button"
+            disabled={checkingUpdates}
+            onClick={handleCheckRuntimeUpdates}
+            className="inline-flex items-center gap-1 text-xs text-rhine-cyan hover:underline disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`h-3 w-3 ${checkingUpdates ? "animate-spin" : ""}`}
+            />
+            {checkingUpdates ? "检查官方源..." : "检查最新版本"}
+          </button>
+        </div>
+
+        <p className="mt-1 text-xs text-slate-400">
+          托管目录：<code className="font-mono text-slate-300">{runtimeDir || "%LOCALAPPDATA%\\RhineLink\\runtime"}</code>
+          。所有下载均强制校验官方 SHA-256 指纹。
+        </p>
+
+        <div className="mt-3">
+          <label className="mb-1 block text-xs text-slate-400">
+            GitHub Releases 下载加速镜像前缀（可选，仅允许 HTTPS）
+          </label>
+          <input
+            value={draft.github_mirror}
+            onChange={(e) =>
+              setDraft({ ...draft, github_mirror: e.target.value })
+            }
+            placeholder="留空则直连 github.com；国内如下载缓慢可填 HTTPS 镜像前缀"
+            className="w-full rounded-lg border border-obsidian-600 bg-obsidian-950 px-3 py-2 font-mono text-xs text-slate-100"
+          />
+        </div>
+
+        <div className="mt-4 space-y-2.5">
+          {runtimes.map((rt) => {
+            const prog = runtimeProgress[rt.component];
+            return (
+              <div
+                key={rt.component}
+                className="rounded-lg border border-obsidian-800 bg-obsidian-950 p-3.5 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2 font-medium text-slate-100">
+                      <span>{rt.display_name}</span>
+                      {rt.managed_installed && (
+                        <span className="rounded bg-rhine-cyan/15 px-1.5 py-0.5 font-mono text-[10px] text-rhine-cyan">
+                          托管 {rt.managed_version ?? "已安装"}
+                        </span>
+                      )}
+                      {rt.latest_version && (
+                        <span className="font-mono text-[10px] text-slate-400">
+                          官方最新 {rt.latest_version}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] text-slate-500">
+                      {rt.managed_exe_path ??
+                        (rt.component === "tailscale"
+                          ? "Tailscale 依赖系统网卡驱动，将拉取官方 MSI 并校验后静默安装"
+                          : "尚未下载托管便携版（可一键拉取，无需管理员权限）")}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busyComp !== null}
+                      onClick={() => handleInstallRuntime(rt.component)}
+                      className="inline-flex items-center gap-1 rounded-md border border-rhine-amber/40 bg-rhine-amber/10 px-3 py-1.5 text-xs font-medium text-rhine-gold hover:bg-rhine-amber/20 disabled:opacity-50"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {busyComp === rt.component
+                        ? "下载中..."
+                        : rt.managed_installed
+                        ? "更新/重装"
+                        : "一键下载安装"}
+                    </button>
+                    {rt.component === "sunshine" && (
+                      <button
+                        type="button"
+                        disabled={busyComp !== null}
+                        onClick={() => handleInstallRuntime("sunshine_msi")}
+                        className="rounded-md border border-obsidian-600 bg-obsidian-850 px-2.5 py-1.5 text-[11px] text-slate-300 hover:border-rhine-cyan/50 hover:text-rhine-cyan disabled:opacity-50"
+                        title="需要手柄驱动(ViGEmBus)或锁屏前串流时可安装官方 MSI 系统服务版"
+                      >
+                        安装服务版 MSI
+                      </button>
+                    )}
+                    {rt.managed_installed && rt.component !== "tailscale" && (
+                      <button
+                        type="button"
+                        disabled={busyComp !== null}
+                        onClick={() => handleRemoveRuntime(rt.component)}
+                        className="rounded p-1.5 text-slate-400 hover:bg-rhine-rose/10 hover:text-rhine-rose"
+                        title="移除托管便携版"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {prog && (
+                  <div className="mt-2 border-t border-obsidian-800 pt-2 text-[11px]">
+                    <div className="flex justify-between text-slate-300">
+                      <span>{prog.message}</span>
+                      <span className="font-mono text-rhine-cyan">
+                        {prog.percent.toFixed(0)}%
+                      </span>
+                    </div>
+                    <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-obsidian-800">
+                      <div
+                        className={`h-full transition-all ${
+                          prog.stage === "error"
+                            ? "bg-rhine-rose"
+                            : prog.stage === "done"
+                            ? "bg-rhine-emerald"
+                            : "bg-rhine-amber"
+                        }`}
+                        style={{
+                          width: `${Math.min(100, Math.max(4, prog.percent))}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </div>
 

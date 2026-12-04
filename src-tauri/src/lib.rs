@@ -12,6 +12,7 @@ pub mod moonlight;
 pub mod paths;
 pub mod power;
 pub mod profiles;
+pub mod runtime;
 pub mod secrets;
 pub mod sunshine;
 pub mod tailscale;
@@ -57,6 +58,7 @@ pub fn run() {
     let agent_client = AgentClient::new(identity.clone());
     let agent_server = Arc::new(AgentServerController::default());
     let session = Arc::new(SessionManager::default());
+    let managed_sunshine = Arc::new(crate::runtime::ManagedSunshineRunner::default());
     let last_tailscale = Arc::new(RwLock::new(None));
 
     tauri::Builder::default()
@@ -92,6 +94,7 @@ pub fn run() {
                 agent_client: agent_client.clone(),
                 session: session.clone(),
                 clipboard: clipboard.clone(),
+                managed_sunshine: managed_sunshine.clone(),
                 last_tailscale: last_tailscale.clone(),
             };
             app.manage(runtime);
@@ -192,6 +195,12 @@ pub fn run() {
             commands::update_config,
             commands::detect_tools,
             commands::install_dependency_winget,
+            commands::get_runtime_dir,
+            commands::get_runtime_statuses,
+            commands::install_runtime_component_cmd,
+            commands::install_all_missing_runtimes_cmd,
+            commands::remove_runtime_component_cmd,
+            commands::toggle_managed_sunshine_cmd,
             commands::refresh_tailscale_devices,
             commands::ping_device,
             commands::get_host_runtime_info,

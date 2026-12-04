@@ -9,6 +9,7 @@ import {
   type PendingTrustRequest,
   type Profile,
   type ProfileOverrides,
+  type RuntimeDownloadProgress,
   type SessionSnapshot,
   type TailscaleSnapshot,
   type TransferProgress,
@@ -29,6 +30,7 @@ interface AppStore {
   hostInfo: HostRuntimeInfo | null;
   session: SessionSnapshot;
   transfers: TransferProgress[];
+  runtimeProgress: Record<string, RuntimeDownloadProgress>;
   diagnostics: DiagnosticsReport | null;
   pendingTrusts: PendingTrustRequest[];
   toasts: ToastItem[];
@@ -61,6 +63,7 @@ interface AppStore {
   applyTailscaleSnapshot: (snap: TailscaleSnapshot) => void;
   applySessionSnapshot: (snap: SessionSnapshot) => void;
   upsertTransferProgress: (p: TransferProgress) => void;
+  applyRuntimeProgress: (p: RuntimeDownloadProgress) => void;
   pushPendingTrust: (req: PendingTrustRequest) => void;
 }
 
@@ -86,6 +89,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   hostInfo: null,
   session: DEFAULT_SESSION,
   transfers: [],
+  runtimeProgress: {},
   diagnostics: null,
   pendingTrusts: [],
   toasts: [],
@@ -264,6 +268,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
       return { transfers: [p, ...s.transfers].slice(0, 50) };
     }),
+  applyRuntimeProgress: (p) =>
+    set((s) => ({
+      runtimeProgress: { ...s.runtimeProgress, [p.component]: p },
+    })),
   pushPendingTrust: (req) =>
     set((s) => ({
       pendingTrusts: [

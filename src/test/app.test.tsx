@@ -73,4 +73,18 @@ describe("useAppStore", () => {
     });
     expect(ok).toBe(false);
   });
+
+  it("tracks runtime download progress per component", () => {
+    const store = useAppStore.getState();
+    store.applyRuntimeProgress({
+      component: "moonlight",
+      stage: "downloading",
+      version: "v6.2.0",
+      bytes_downloaded: 1024,
+      total_bytes: 2048,
+      percent: 50,
+      message: "下载中",
+    });
+    expect(useAppStore.getState().runtimeProgress["moonlight"]?.percent).toBe(50);
+  });
 });
