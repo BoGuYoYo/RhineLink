@@ -1,0 +1,239 @@
+use crate::config::ToolPathsConfig;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PathSource {
+    Configured,
+    Registry,
+    DefaultPath,
+    PathEnv,
+    Missing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolInfo {
+    pub name: String,
+    pub found: bool,
+    pub path: Option<String>,
+    pub source: PathSource,
+    pub winget_id: String,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedTools {
+    pub tailscale: ToolInfo,
+    pub sunshine: ToolInfo,
+    pub moonlight: ToolInfo,
+}
+
+impl DetectedTools {
+    pub fn all_found(&self) -> bool {
+        self.tailscale.found && self.sunshine.found && self.moonlight.found
+    }
+}
+
+pub fn detect_all_tools(configured: &ToolPathsConfig) -> DetectedTools {
+    DetectedTools {
+        tailscale: detect_tool(
+            "Tailscale",
+            &configured.tailscale,
+            &["Tailscale"],
+            &[
+                r"C:\Program Files\Tailscale\tailscale.exe",
+                r"C:\Program Files (x86)\Tailscale\tailscale.exe",
+            ],
+            "tailscale.exe",
+            "Tailscale.Tailscale",
+            "https://tailscale.com/download/windows",
+        ),
+        sunshine: detect_tool(
+            "Sunshine",
+            &configured.sunshine,
+            &["Sunshine"],
+            &[
+                r"C:\Program Files\Sunshine\sunshine.exe",
+                r"C:\Program Files (x86)\Sunshine\sunshine.exe",
+            ],
+            "sunshine.exe",
+            "LizardByte.Sunshine",
+            "https://github.com/LizardByte/Sunshine/releases",
+        ),
+        moonlight: detect_tool(
+            "Moonlight",
+            &configured.moonlight,
+            &["Moonlight"],
+            &[
+                r"C:\Program Files\Moonlight Game Streaming\Moonlight.exe",
+                r"C:\Program Files (x86)\Moonlight Game Streaming\Moonlight.exe",
+            ],
+            "Moonlight.exe",
+            "MoonlightGameStreamingProject.Moonlight",
+            "https://github.com/moonlight-stream/moonlight-qt/releases",
+        ),
+    }
+}
+
+fn detect_tool(
+    name: &str,
+    configured: &str,
+    reg_keywords: &[&str],
+    defaults: &[&str],
+    exe_name: &str,
+    winget_id: &str,
+    download_url: &str,
+) -> ToolInfo {
+    // 1. 用户配置路径
+    if !configured.trim().is_empty() && Path::new(configured).is_file() {
+        return ToolInfo {
+            name: name.to_string(),
+            found: true,
+            path: Some(configured.to_string()),
+            source: PathSource::Configured,
+            winget_id: winget_id.to_string(),
+            download_url: download_url.to_string(),
+        };
+    }
+
+    // 2. 注册表卸载项
+    if let Some(found) = search_registry_uninstall(reg_keywords, exe_name) {
+        return ToolInfo {
+            name: name.to_string(),
+            found: true,
+            path: Some(found.to_string_lossy().to_string()),
+            source: PathSource::Registry,
+            winget_id: winget_id.to_string(),
+            download_url: download_url.to_string(),
+        };
+    }
+
+    // 3. 常见默认路径
+    for candidate in defaults {
+        if Path::new(candidate).is_file() {
+            return ToolInfo {
+                name: name.to_string(),
+                found: true,
+                path: Some((*candidate).to_string()),
+                source: PathSource::DefaultPath,
+                winget_id: winget_id.to_string(),
+                download_url: download_url.to_string(),
+            };
+        }
+    }
+
+    // 4. PATH 环境变量
+    if let Some(found) = search_in_path(exe_name) {
+        return ToolInfo {
+            name: name.to_string(),
+            found: true,
+            path: Some(found.to_string_lossy().to_string()),
+            source: PathSource::PathEnv,
+            winget_id: winget_id.to_string(),
+            download_url: download_url.to_string(),
+        };
+    }
+
+    ToolInfo {
+        name: name.to_string(),
+        found: false,
+        path: None,
+        source: PathSource::Missing,
+        winget_id: winget_id.to_string(),
+        download_url: download_url.to_string(),
+    }
+}
+
+fn search_in_path(exe_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn search_registry_uninstall(keywords: &[&str], exe_name: &str) -> Option<PathBuf> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let roots = [
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ];
+
+    for (hive, subkey_path) in roots {
+        let Ok(root) = RegKey::predef(hive).open_subkey(subkey_path) else {
+            continue;
+        };
+        for name in root.enum_keys().flatten() {
+            let Ok(entry) = root.open_subkey(&name) else {
+                continue;
+            };
+            let display_name: String = entry.get_value("DisplayName").unwrap_or_default();
+            if !keywords
+                .iter()
+                .any(|kw| display_name.to_lowercase().contains(&kw.to_lowercase()))
+            {
+                continue;
+            }
+            if let Ok(loc) = entry.get_value::<String, _>("InstallLocation") {
+                let candidate = Path::new(loc.trim_matches('"')).join(exe_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            if let Ok(icon) = entry.get_value::<String, _>("DisplayIcon") {
+                let cleaned = icon
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"');
+                let p = Path::new(cleaned);
+                if p.is_file()
+                    && p.file_name()
+                        .and_then(|f| f.to_str())
+                        .map(|f| f.eq_ignore_ascii_case(exe_name))
+                        .unwrap_or(false)
+                {
+                    return Some(p.to_path_buf());
+                }
+                if let Some(parent) = p.parent() {
+                    let candidate = parent.join(exe_name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn search_registry_uninstall(_keywords: &[&str], _exe_name: &str) -> Option<PathBuf> {
+    None
+}
+
+pub fn sunshine_config_dir(sunshine_exe: &Path) -> PathBuf {
+    sunshine_exe
+        .parent()
+        .map(|p| p.join("config"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Sunshine\config"))
+}
+
+pub fn sunshine_dxgi_info_exe(sunshine_exe: &Path) -> PathBuf {
+    sunshine_exe
+        .parent()
+        .map(|p| p.join("tools").join("dxgi-info.exe"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Sunshine\tools\dxgi-info.exe"))
+}

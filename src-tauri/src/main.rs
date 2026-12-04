@@ -1,0 +1,28 @@
+// Prevents additional console window on Windows in release, DO NOT REMOVE!!
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+
+    // 提权子任务入口：rhinelink.exe --elevated-task-pipe \\.\pipe\rhinelink-elev-...
+    if args.len() >= 3 && args[1] == "--elevated-task-pipe" {
+        if let Err(e) = rhinelink_lib::elevate::run_elevated_task_pipe(&args[2]) {
+            eprintln!("Elevated task failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // Sunshine prep-cmd hook 入口：rhinelink.exe hook enter <office|game|headless> | hook leave
+    if args.len() >= 3 && args[1] == "hook" {
+        let action = args[2].as_str();
+        let mode = args.get(3).map(|s| s.as_str());
+        if let Err(e) = rhinelink_lib::display::run_hook_cli(action, mode) {
+            eprintln!("Hook failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    rhinelink_lib::run();
+}

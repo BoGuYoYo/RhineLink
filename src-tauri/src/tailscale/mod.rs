@@ -1,0 +1,111 @@
+pub mod ping;
+pub mod status;
+pub mod taildrop;
+
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LinkKind {
+    Direct { endpoint: String },
+    Relay { region: String },
+    Unknown,
+}
+
+impl LinkKind {
+    pub fn is_direct(&self) -> bool {
+        matches!(self, LinkKind::Direct { .. })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentHelloInfo {
+    pub hostname: String,
+    pub version: String,
+    pub sunshine_ready: bool,
+    pub paired_with_client: bool,
+    pub trusted: bool,
+    pub capabilities: Vec<String>,
+    pub mac_address: Option<String>,
+    pub gpu_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TsPeer {
+    pub id: String,
+    pub hostname: String,
+    pub dns_name: String,
+    pub ip4: String,
+    pub os: String,
+    pub online: bool,
+    pub is_self: bool,
+    pub last_seen: Option<String>,
+    pub link: LinkKind,
+    pub latency_ms: Option<u32>,
+    pub rhinelink: Option<AgentHelloInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TailscaleSnapshot {
+    pub version: String,
+    pub backend_state: String,
+    pub logged_in: bool,
+    pub self_node: Option<TsPeer>,
+    pub peers: Vec<TsPeer>,
+}
+
+/// 校验 IP 是否属于 Tailscale CGNAT 网段 100.64.0.0/10
+pub fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+}
+
+pub fn is_tailscale_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_tailscale_ipv4(v4),
+        IpAddr::V6(v6) => {
+            // Tailscale IPv6 ULA fd7a:115c:a1e0::/48
+            let segs = v6.segments();
+            segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0
+        }
+    }
+}
+
+/// 并发探测对端是否运行了 RhineLink Host Agent (:47100/v1/hello)
+pub async fn probe_agent(
+    ip: &str,
+    port: u16,
+    client_key_id: Option<&str>,
+) -> Option<AgentHelloInfo> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(800))
+        .build()
+        .ok()?;
+    let mut url = format!("http://{ip}:{port}/v1/hello");
+    if let Some(kid) = client_key_id {
+        url.push_str(&format!("?key_id={kid}"));
+    }
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<AgentHelloInfo>().await.ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tailscale_cgnat_validation() {
+        assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 100, 15, 12)));
+        assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(!is_tailscale_ipv4(Ipv4Addr::new(100, 63, 255, 255)));
+        assert!(!is_tailscale_ipv4(Ipv4Addr::new(100, 128, 0, 1)));
+        assert!(!is_tailscale_ipv4(Ipv4Addr::new(192, 168, 1, 10)));
+        assert!(!is_tailscale_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+    }
+}

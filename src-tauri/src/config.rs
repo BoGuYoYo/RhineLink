@@ -1,0 +1,430 @@
+use crate::error::{AppError, AppResult};
+use crate::profiles::{builtin_profiles, Profile};
+use directories::BaseDirs;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AppRole {
+    Host,
+    Client,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ToolPathsConfig {
+    pub tailscale: String,
+    pub sunshine: String,
+    pub moonlight: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_agent_port")]
+    pub agent_port: u16,
+    #[serde(default)]
+    pub adapter_name: String,
+    #[serde(default)]
+    pub output_name: String,
+    /// "parsec" | "vdd" | "none"
+    #[serde(default = "default_virtual_display")]
+    pub virtual_display: String,
+    #[serde(default = "default_download_dir")]
+    pub download_dir: String,
+    /// 白名单允许远程下载的根目录
+    #[serde(default)]
+    pub allowed_download_roots: Vec<String>,
+    #[serde(default = "default_sunshine_user")]
+    pub sunshine_user: String,
+    /// 是否向未互信的同 Tailnet 节点暴露 GPU/MAC/Sunshine 指纹（默认关闭以最小化信息泄露）
+    #[serde(default)]
+    pub expose_device_fingerprint: bool,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            agent_port: default_agent_port(),
+            adapter_name: String::new(),
+            output_name: String::new(),
+            virtual_display: default_virtual_display(),
+            download_dir: default_download_dir(),
+            allowed_download_roots: vec![default_download_dir()],
+            sunshine_user: default_sunshine_user(),
+            expose_device_fingerprint: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientConfig {
+    #[serde(default = "default_profile_id")]
+    pub default_profile: String,
+    /// "both" | "to_host" | "from_host" | "off"
+    #[serde(default = "default_clipboard_mode")]
+    pub clipboard_sync: String,
+    #[serde(default = "default_true")]
+    pub show_session_overlay: bool,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            default_profile: default_profile_id(),
+            clipboard_sync: default_clipboard_mode(),
+            show_session_overlay: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedDevice {
+    pub name: String,
+    pub ts_ip: String,
+    #[serde(default)]
+    pub mac: String,
+    #[serde(default)]
+    pub wol_relay: String,
+    #[serde(default = "default_profile_id")]
+    pub last_profile: String,
+    #[serde(default)]
+    pub last_connected_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustedPeer {
+    pub key_id: String,
+    pub name: String,
+    pub public_key_b64: String,
+    pub added_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default = "default_roles")]
+    pub role: Vec<AppRole>,
+    #[serde(default)]
+    pub autostart: bool,
+    #[serde(default = "default_language")]
+    pub language: String,
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
+    #[serde(default = "default_hotkey")]
+    pub hotkey: String,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default)]
+    pub paths: ToolPathsConfig,
+    #[serde(default)]
+    pub host: HostConfig,
+    #[serde(default)]
+    pub client: ClientConfig,
+    #[serde(default)]
+    pub devices: Vec<SavedDevice>,
+    #[serde(default = "builtin_profiles")]
+    pub profile: Vec<Profile>,
+    #[serde(default)]
+    pub trusted_clients: Vec<TrustedPeer>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_version() -> u32 {
+    1
+}
+fn default_agent_port() -> u16 {
+    47100
+}
+fn default_virtual_display() -> String {
+    "parsec".to_string()
+}
+fn default_download_dir() -> String {
+    "%USERPROFILE%\\Downloads\\RhineLink".to_string()
+}
+fn default_sunshine_user() -> String {
+    "rhinelink".to_string()
+}
+fn default_profile_id() -> String {
+    "office".to_string()
+}
+fn default_clipboard_mode() -> String {
+    "both".to_string()
+}
+fn default_roles() -> Vec<AppRole> {
+    vec![AppRole::Host, AppRole::Client]
+}
+fn default_language() -> String {
+    "zh-CN".to_string()
+}
+fn default_log_level() -> String {
+    "info".to_string()
+}
+fn default_hotkey() -> String {
+    "Ctrl+Alt+Shift+R".to_string()
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            version: default_version(),
+            role: default_roles(),
+            autostart: false,
+            language: default_language(),
+            log_level: default_log_level(),
+            hotkey: default_hotkey(),
+            onboarding_completed: false,
+            paths: ToolPathsConfig::default(),
+            host: HostConfig::default(),
+            client: ClientConfig::default(),
+            devices: Vec::new(),
+            profile: builtin_profiles(),
+            trusted_clients: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn find_profile(&self, id: &str) -> Option<&Profile> {
+        self.profile.iter().find(|p| p.id == id)
+    }
+
+    pub fn upsert_device(&mut self, device: SavedDevice) {
+        if let Some(existing) = self.devices.iter_mut().find(|d| d.ts_ip == device.ts_ip) {
+            *existing = device;
+        } else {
+            self.devices.push(device);
+        }
+    }
+}
+
+/// 返回 `%APPDATA%\RhineLink`（非 Windows 下回退到 config_dir/RhineLink）
+pub fn app_data_dir() -> PathBuf {
+    if let Some(base) = BaseDirs::new() {
+        base.config_dir().join("RhineLink")
+    } else {
+        PathBuf::from(".rhinelink")
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    app_data_dir().join("config.toml")
+}
+
+pub fn log_dir() -> PathBuf {
+    app_data_dir().join("logs")
+}
+
+pub fn display_backup_path() -> PathBuf {
+    app_data_dir().join("display_backup.json")
+}
+
+pub fn upload_staging_dir() -> PathBuf {
+    app_data_dir().join("staging")
+}
+
+pub fn load_or_create_config() -> AppResult<AppConfig> {
+    load_or_create_config_at(&config_path())
+}
+
+pub fn load_or_create_config_at(path: &Path) -> AppResult<AppConfig> {
+    let bak_path = backup_path_for(path);
+    if path.exists() {
+        let content = fs::read_to_string(path)?;
+        match toml::from_str::<AppConfig>(&content) {
+            Ok(mut cfg) => {
+                if cfg.profile.is_empty() {
+                    cfg.profile = builtin_profiles();
+                }
+                return Ok(cfg);
+            }
+            Err(primary_err) => {
+                // 若主配置因异常断电损坏，自动尝试从 .bak 备份恢复
+                if bak_path.is_file() {
+                    if let Ok(bak_content) = fs::read_to_string(&bak_path) {
+                        if let Ok(mut recovered) = toml::from_str::<AppConfig>(&bak_content) {
+                            tracing::warn!(
+                                "主配置 {} 解析失败 ({primary_err})，已从备份 {} 自动恢复",
+                                path.display(),
+                                bak_path.display()
+                            );
+                            if recovered.profile.is_empty() {
+                                recovered.profile = builtin_profiles();
+                            }
+                            let _ = save_config_at(path, &recovered);
+                            return Ok(recovered);
+                        }
+                    }
+                }
+                return Err(AppError::Config(format!("解析 config.toml 失败: {primary_err}")));
+            }
+        }
+    } else if bak_path.is_file() {
+        let bak_content = fs::read_to_string(&bak_path)?;
+        let mut recovered: AppConfig = toml::from_str(&bak_content)
+            .map_err(|e| AppError::Config(format!("从备份恢复 config.toml 失败: {e}")))?;
+        if recovered.profile.is_empty() {
+            recovered.profile = builtin_profiles();
+        }
+        save_config_at(path, &recovered)?;
+        Ok(recovered)
+    } else {
+        let cfg = AppConfig::default();
+        save_config_at(path, &cfg)?;
+        Ok(cfg)
+    }
+}
+
+fn backup_path_for(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.toml");
+    path.with_file_name(format!("{name}.bak"))
+}
+
+pub fn save_config(cfg: &AppConfig) -> AppResult<()> {
+    save_config_at(&config_path(), cfg)
+}
+
+/// 原子写入配置：写入同目录临时文件 -> flush + sync_all -> 保留 .bak 备份 -> 原子替换目标文件
+pub fn save_config_at(path: &Path, cfg: &AppConfig) -> AppResult<()> {
+    use std::io::Write;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let rendered = toml::to_string_pretty(cfg)
+        .map_err(|e| AppError::Config(format!("序列化 config.toml 失败: {e}")))?;
+
+    let tmp_path = path.with_file_name(format!(
+        ".config.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let write_res = (|| -> AppResult<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(rendered.as_bytes())?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    // 保留上一份有效配置作为 .bak 备份
+    if path.is_file() {
+        let bak_path = backup_path_for(path);
+        let _ = fs::copy(path, &bak_path);
+    }
+
+    if let Err(e) = atomic_replace_file(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn atomic_replace_file(src: &Path, dst: &Path) -> AppResult<()> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let src_h = HSTRING::from(src.as_os_str());
+    let dst_h = HSTRING::from(dst.as_os_str());
+    unsafe {
+        MoveFileExW(
+            PCWSTR(src_h.as_ptr()),
+            PCWSTR(dst_h.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+        .map_err(|e| AppError::Config(format!("原子替换配置文件失败: {e}")))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn atomic_replace_file(src: &Path, dst: &Path) -> AppResult<()> {
+    fs::rename(src, dst)?;
+    Ok(())
+}
+
+pub fn expand_env_path(raw: &str) -> PathBuf {
+    let mut s = raw.to_string();
+    for var in ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "TEMP"] {
+        let token = format!("%{var}%");
+        if s.contains(&token) {
+            if let Ok(val) = std::env::var(var) {
+                s = s.replace(&token, &val);
+            }
+        }
+    }
+    PathBuf::from(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_roundtrip_toml() {
+        let dir = std::env::temp_dir().join(format!("rhinelink-test-{}", uuid::Uuid::new_v4()));
+        let cfg_file = dir.join("config.toml");
+
+        let mut cfg = AppConfig::default();
+        cfg.host.adapter_name = "NVIDIA GeForce RTX 3070".to_string();
+        cfg.upsert_device(SavedDevice {
+            name: "Home-3070".to_string(),
+            ts_ip: "100.64.0.10".to_string(),
+            mac: "AA:BB:CC:DD:EE:FF".to_string(),
+            wol_relay: "nas".to_string(),
+            last_profile: "game".to_string(),
+            last_connected_at: None,
+        });
+
+        save_config_at(&cfg_file, &cfg).expect("save config");
+        let loaded = load_or_create_config_at(&cfg_file).expect("load config");
+        assert_eq!(loaded.host.adapter_name, "NVIDIA GeForce RTX 3070");
+        assert_eq!(loaded.devices.len(), 1);
+        assert_eq!(loaded.profile.len(), 3);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn atomic_config_writes_backup_and_recovers_from_corruption() {
+        let dir = std::env::temp_dir().join(format!("rhinelink-bak-{}", uuid::Uuid::new_v4()));
+        let cfg_file = dir.join("config.toml");
+
+        let mut v1 = AppConfig::default();
+        v1.host.adapter_name = "NVIDIA GeForce RTX 3070".to_string();
+        save_config_at(&cfg_file, &v1).unwrap();
+
+        let mut v2 = v1.clone();
+        v2.host.agent_port = 47200;
+        save_config_at(&cfg_file, &v2).unwrap();
+
+        // 确认 .bak 已保留上一份配置
+        assert!(dir.join("config.toml.bak").is_file());
+
+        // 模拟写入中断导致主配置损坏截断
+        fs::write(&cfg_file, "version = 1\n[host\nbroken_toml =").unwrap();
+
+        let recovered = load_or_create_config_at(&cfg_file).expect("should recover from .bak");
+        assert_eq!(recovered.host.adapter_name, "NVIDIA GeForce RTX 3070");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+}
