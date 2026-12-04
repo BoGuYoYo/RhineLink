@@ -37,7 +37,6 @@
       "icons/icon.ico"
     ],
     "resources": [
-      "../THIRD_PARTY_LICENSES.md",
       "bundled-runtime/**/*"
     ],
     "windows": {

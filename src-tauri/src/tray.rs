@@ -49,7 +49,19 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             }
             "quit" => {
                 if let Some(rt) = app.try_state::<crate::commands::AppRuntimeState>() {
+                    rt.clipboard.shutdown();
                     rt.managed_sunshine.stop();
+                    let _ = crate::power::set_keep_awake(false);
+                    let sess = rt.session.clone();
+                    let srv = rt.agent_server.clone();
+                    let cb = rt.clipboard.clone();
+                    let app_clone = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = sess.stop_session(None, false, Some(&cb), None).await;
+                        srv.stop().await;
+                        app_clone.exit(0);
+                    });
+                    return;
                 }
                 app.exit(0);
             }

@@ -35,10 +35,10 @@ pub struct GpuAdapterInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DisplayBackup {
-    device_name: String,
-    width: u32,
-    height: u32,
-    refresh_hz: u32,
+    device_name: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    refresh_hz: Option<u32>,
     previous_power_scheme: Option<String>,
 }
 
@@ -170,20 +170,30 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
                 continue;
             }
 
-            // 查找该分辨率下支持的最高刷新率
+            // 查找该分辨率与同色深非隔行下支持的最高刷新率
             let mut max_hz = dm.dmDisplayFrequency;
             let mut mode_idx = 0u32;
             loop {
                 let mut m: DEVMODEW = std::mem::zeroed();
                 m.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
-                if !EnumDisplaySettingsW(PCWSTR(dev_w.as_ptr()), windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(mode_idx), &mut m).as_bool() {
+                if !EnumDisplaySettingsW(
+                    PCWSTR(dev_w.as_ptr()),
+                    windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(mode_idx),
+                    &mut m,
+                )
+                .as_bool()
+                {
                     break;
                 }
                 mode_idx += 1;
-                if m.dmPelsWidth == dm.dmPelsWidth && m.dmPelsHeight == dm.dmPelsHeight {
-                    if m.dmDisplayFrequency > max_hz {
-                        max_hz = m.dmDisplayFrequency;
-                    }
+                let is_interlaced = (m.Anonymous2.dmDisplayFlags & 0x0000_0002) != 0;
+                if m.dmPelsWidth == dm.dmPelsWidth
+                    && m.dmPelsHeight == dm.dmPelsHeight
+                    && m.dmBitsPerPel == dm.dmBitsPerPel
+                    && !is_interlaced
+                    && m.dmDisplayFrequency > max_hz
+                {
+                    max_hz = m.dmDisplayFrequency;
                 }
             }
 
@@ -222,6 +232,31 @@ pub fn primary_display_resolution() -> Option<(u32, u32)> {
         .map(|d| (d.width, d.height))
 }
 
+fn write_backup_atomic(backup: &DisplayBackup) -> AppResult<()> {
+    let backup_path = display_backup_path();
+    if let Some(p) = backup_path.parent() {
+        if !p.as_os_str().is_empty() {
+            fs::create_dir_all(p)?;
+        }
+    }
+    let tmp = backup_path.with_file_name(format!(
+        ".display_backup.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let rendered = serde_json::to_string_pretty(backup)?;
+    fs::write(&tmp, rendered)?;
+    if let Err(e) = fs::rename(&tmp, &backup_path) {
+        if backup_path.exists() {
+            let _ = fs::remove_file(&backup_path);
+            fs::rename(&tmp, &backup_path)?;
+        } else {
+            let _ = fs::remove_file(&tmp);
+            return Err(AppError::Io(e));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub fn apply_display_mode(
     device_name: &str,
@@ -231,33 +266,54 @@ pub fn apply_display_mode(
 ) -> AppResult<()> {
     use windows::core::PCWSTR;
     use windows::Win32::Graphics::Gdi::{
-        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY, DEVMODEW,
-        DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSWIDTH, DM_PELSHEIGHT,
-        ENUM_CURRENT_SETTINGS,
+        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_TYPE, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
+        DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
     };
 
-    let dev_w: Vec<u16> = device_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let dev_w: Vec<u16> = device_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     unsafe {
         let mut current: DEVMODEW = std::mem::zeroed();
         current.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
-        if !EnumDisplaySettingsW(PCWSTR(dev_w.as_ptr()), ENUM_CURRENT_SETTINGS, &mut current).as_bool() {
-            return Err(AppError::Display(format!("无法读取显示器 {device_name} 当前模式")));
+        if !EnumDisplaySettingsW(PCWSTR(dev_w.as_ptr()), ENUM_CURRENT_SETTINGS, &mut current)
+            .as_bool()
+        {
+            return Err(AppError::Display(format!(
+                "无法读取显示器 {device_name} 当前模式"
+            )));
         }
 
-        // 若尚未备份，先保存原显示设置以便退出或崩溃后恢复
+        // 若尚未备份，先保存原显示设置与当前电源计划（若已有仅含电源计划的备份则补齐显示模式字段）
         let backup_path = display_backup_path();
-        if !backup_path.exists() {
-            let backup = DisplayBackup {
-                device_name: device_name.to_string(),
-                width: current.dmPelsWidth,
-                height: current.dmPelsHeight,
-                refresh_hz: current.dmDisplayFrequency,
+        let created_fresh = !backup_path.exists();
+        let mut backup = if backup_path.is_file() {
+            fs::read_to_string(&backup_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<DisplayBackup>(&s).ok())
+                .unwrap_or(DisplayBackup {
+                    device_name: None,
+                    width: None,
+                    height: None,
+                    refresh_hz: None,
+                    previous_power_scheme: get_active_power_scheme(),
+                })
+        } else {
+            DisplayBackup {
+                device_name: None,
+                width: None,
+                height: None,
+                refresh_hz: None,
                 previous_power_scheme: get_active_power_scheme(),
-            };
-            if let Some(p) = backup_path.parent() {
-                let _ = fs::create_dir_all(p);
             }
-            let _ = fs::write(&backup_path, serde_json::to_string_pretty(&backup)?);
+        };
+        if backup.device_name.is_none() {
+            backup.device_name = Some(device_name.to_string());
+            backup.width = Some(current.dmPelsWidth);
+            backup.height = Some(current.dmPelsHeight);
+            backup.refresh_hz = Some(current.dmDisplayFrequency);
+            write_backup_atomic(&backup)?;
         }
 
         let mut target = current;
@@ -266,14 +322,18 @@ pub fn apply_display_mode(
         target.dmDisplayFrequency = refresh_hz;
         target.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
 
+        // 使用动态模式（CDS_TYPE(0)，不写 CDS_UPDATEREGISTRY），避免崩溃时永久污染注册表显示配置
         let ret = ChangeDisplaySettingsExW(
             PCWSTR(dev_w.as_ptr()),
             Some(&target),
             None,
-            CDS_UPDATEREGISTRY,
+            CDS_TYPE(0),
             None,
         );
         if ret != DISP_CHANGE_SUCCESSFUL {
+            if created_fresh {
+                let _ = fs::remove_file(&backup_path);
+            }
             return Err(AppError::Display(format!(
                 "切换显示模式 {width}x{height}@{refresh_hz}Hz 失败（Win32 代码 {}）",
                 ret.0
@@ -293,26 +353,46 @@ pub fn apply_display_mode(
     Ok(())
 }
 
-/// 恢复备份的显示模式与电源计划（退出串流或异常崩溃重启后自动调用）
+/// 恢复备份的显示模式与电源计划（退出串流或异常崩溃重启后自动调用；恢复成功后再删除备份）
 pub fn restore_display_backup() -> AppResult<bool> {
     let path = display_backup_path();
     if !path.is_file() {
         return Ok(false);
     }
-    let raw = fs::read_to_string(&path)?;
-    let backup: DisplayBackup = serde_json::from_str(&raw)?;
-    let _ = fs::remove_file(&path);
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("读取 display_backup.json 失败，已移除损坏文件: {e}");
+            let _ = fs::remove_file(&path);
+            return Ok(false);
+        }
+    };
+    let backup: DisplayBackup = match serde_json::from_str(&raw) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!("解析 display_backup.json 失败，已移除损坏备份: {e}");
+            let _ = fs::remove_file(&path);
+            return Ok(false);
+        }
+    };
 
-    let _ = apply_display_mode_raw(
-        &backup.device_name,
+    if let (Some(dev), Some(w), Some(h), Some(hz)) = (
+        backup.device_name.as_deref(),
         backup.width,
         backup.height,
         backup.refresh_hz,
-    );
+    ) {
+        if let Err(e) = apply_display_mode_raw(dev, w, h, hz) {
+            tracing::warn!("恢复原显示模式失败: {e}");
+        }
+    }
     if let Some(guid) = backup.previous_power_scheme {
-        let _ = restore_power_scheme(&guid);
+        if let Err(e) = restore_power_scheme(&guid) {
+            tracing::warn!("恢复原电源计划失败: {e}");
+        }
     }
     let _ = set_keep_awake(false);
+    let _ = fs::remove_file(&path);
     Ok(true)
 }
 
@@ -325,11 +405,13 @@ fn apply_display_mode_raw(
 ) -> AppResult<()> {
     use windows::core::PCWSTR;
     use windows::Win32::Graphics::Gdi::{
-        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY, DEVMODEW,
-        DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
-        ENUM_CURRENT_SETTINGS,
+        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_TYPE, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
+        DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
     };
-    let dev_w: Vec<u16> = device_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let dev_w: Vec<u16> = device_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     unsafe {
         let mut dm: DEVMODEW = std::mem::zeroed();
         dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
@@ -344,7 +426,7 @@ fn apply_display_mode_raw(
             PCWSTR(dev_w.as_ptr()),
             Some(&dm),
             None,
-            CDS_UPDATEREGISTRY,
+            CDS_TYPE(0),
             None,
         );
         if ret != DISP_CHANGE_SUCCESSFUL {
@@ -384,10 +466,23 @@ pub fn run_hook_cli(action: &str, mode: Option<&str>) -> AppResult<()> {
                 displays.iter().find(|d| d.is_primary).or_else(|| displays.first())
             };
 
-            let _ = set_keep_awake(true);
-
+            // 必须在切换至高性能电源计划之前先读取并备份原电源计划，确保 hook leave 能准确还原
             if mode == "game" {
-                let _ = set_high_perf_power_scheme();
+                let backup_path = display_backup_path();
+                if !backup_path.exists() {
+                    if let Some(prev_guid) = get_active_power_scheme() {
+                        let _ = write_backup_atomic(&DisplayBackup {
+                            device_name: None,
+                            width: None,
+                            height: None,
+                            refresh_hz: None,
+                            previous_power_scheme: Some(prev_guid),
+                        });
+                    }
+                }
+                if let Err(e) = set_high_perf_power_scheme() {
+                    tracing::warn!("hook enter 切换高性能电源计划失败: {e}");
+                }
             }
 
             if let Some(disp) = target_display {

@@ -81,8 +81,13 @@ pub async fn probe_agent(
     port: u16,
     identity: Option<&crate::agent::auth::DeviceIdentity>,
 ) -> Option<AgentHelloInfo> {
+    let parsed_ip = crate::client::agent_client::validate_agent_host_ip(ip).ok()?;
+    let addr = std::net::SocketAddr::new(parsed_ip, port);
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(800))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .ok()?;
 
@@ -91,7 +96,7 @@ pub async fn probe_agent(
         let empty = std::collections::BTreeMap::new();
         let h = id.sign_request("GET", path, &empty, &[]);
         if let Ok(resp) = client
-            .get(format!("http://{ip}:{port}{path}"))
+            .get(format!("http://{addr}{path}"))
             .header("X-RL-Key", h.key_id)
             .header("X-RL-Ts", h.ts.to_string())
             .header("X-RL-Nonce", h.nonce)
@@ -107,7 +112,7 @@ pub async fn probe_agent(
         }
     }
 
-    let url = format!("http://{ip}:{port}/v1/hello");
+    let url = format!("http://{addr}/v1/hello");
     let resp = client.get(&url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;

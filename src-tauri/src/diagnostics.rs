@@ -1,18 +1,28 @@
 use crate::config::{app_data_dir, log_dir, AppConfig};
 use crate::display::{detect_gpus, detect_primary_gpu, is_virtual_adapter_name};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::paths::{detect_all_tools, sunshine_config_dir};
+use crate::secrets::system32_exe;
 use crate::sunshine::conf::read_sunshine_conf;
-use crate::sunshine::installer::query_sunshine_service;
+use crate::sunshine::installer::{has_windows_sunshine_service, query_sunshine_service};
 use crate::tailscale::ping::{ping_peer, run_netcheck};
 use crate::tailscale::status::fetch_status;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use sysinfo::System;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 诊断包中单个日志文件的最大截取尾部大小（2 MiB），防 debug 巨型日志耗尽内存
+const MAX_DIAG_LOG_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -45,7 +55,10 @@ pub async fn run_full_diagnostics(
     target_ip: Option<&str>,
 ) -> DiagnosticsReport {
     let mut items = Vec::new();
-    let tools = detect_all_tools(&cfg.paths);
+    let cfg_paths = cfg.paths.clone();
+    let tools = tokio::task::spawn_blocking(move || detect_all_tools(&cfg_paths))
+        .await
+        .unwrap_or_else(|_| detect_all_tools(&cfg.paths));
 
     // 1. Tailscale 登录与版本
     if let Some(ts_path) = &tools.tailscale.path {
@@ -62,7 +75,10 @@ pub async fn run_full_diagnostics(
                     title: "Tailscale 组网状态".to_string(),
                     severity: DiagSeverity::Ok,
                     summary: format!("已登录并运行（IP: {self_ip}，版本 {}）", snap.version),
-                    detail: format!("在线节点数: {}（不含本机）", snap.peers.iter().filter(|p| p.online).count()),
+                    detail: format!(
+                        "在线节点数: {}（不含本机）",
+                        snap.peers.iter().filter(|p| p.online).count()
+                    ),
                     fix_action: None,
                     fix_label: None,
                 });
@@ -154,12 +170,11 @@ pub async fn run_full_diagnostics(
                             ),
                             (crate::tailscale::LinkKind::Relay { region }, Some(ms)) => (
                                 DiagSeverity::Warn,
-                                format!("经 DERP({region}) 中继连接 {ip}，延迟 {ms}ms（游戏体验受限）"),
+                                format!(
+                                    "经 DERP({region}) 中继连接 {ip}，延迟 {ms}ms（游戏体验受限）"
+                                ),
                             ),
-                            _ => (
-                                DiagSeverity::Error,
-                                format!("无法 ping 通目标 {ip}"),
-                            ),
+                            _ => (DiagSeverity::Error, format!("无法 ping 通目标 {ip}")),
                         };
                         items.push(DiagItem {
                             id: "target_link".to_string(),
@@ -197,205 +212,241 @@ pub async fn run_full_diagnostics(
         });
     }
 
-    // 4. Sunshine 安装与运行状态
-    let svc = query_sunshine_service();
-    if !tools.sunshine.found {
-        items.push(DiagItem {
-            id: "sunshine_service".to_string(),
-            title: "Sunshine 被控端服务".to_string(),
-            severity: DiagSeverity::Warn,
-            summary: "本机未安装 Sunshine（如仅作控制端可忽略）".to_string(),
-            detail: "需要把本机作为被控端时，请安装 LizardByte.Sunshine（推荐勾选 ViGEmBus 手柄驱动）。".to_string(),
-            fix_action: Some("install_sunshine".to_string()),
-            fix_label: Some("通过 winget 安装 Sunshine".to_string()),
+    // 4-9. 将同步硬件/服务/端口/进程扫描整体移入 spawn_blocking，不阻塞 Tokio 异步线程
+    let tools_for_blocking = tools.clone();
+    let agent_port = cfg.host.agent_port;
+    let local_items = tokio::task::spawn_blocking(move || {
+        let mut local = Vec::new();
+
+        // 4. Sunshine 安装与运行状态
+        let svc = query_sunshine_service();
+        let has_service = has_windows_sunshine_service();
+        if !tools_for_blocking.sunshine.found {
+            local.push(DiagItem {
+                id: "sunshine_service".to_string(),
+                title: "Sunshine 被控端服务".to_string(),
+                severity: DiagSeverity::Warn,
+                summary: "本机未安装 Sunshine（如仅作控制端可忽略）".to_string(),
+                detail: "需要把本机作为被控端时，可使用内置离线/托管便携版或安装系统服务版。"
+                    .to_string(),
+                fix_action: Some("install_sunshine".to_string()),
+                fix_label: Some("通过 winget 安装 Sunshine".to_string()),
+            });
+        } else if !svc.running {
+            local.push(DiagItem {
+                id: "sunshine_service".to_string(),
+                title: "Sunshine 被控端服务".to_string(),
+                severity: DiagSeverity::Error,
+                summary: format!("Sunshine 已就绪但未运行（{}）", svc.state_text),
+                detail: if has_service {
+                    "启动 SunshineService 后方可接受 Moonlight 串流连接。".to_string()
+                } else {
+                    "当前使用便携版 Sunshine，点击一键启动即可以用户态运行。".to_string()
+                },
+                fix_action: Some("start_sunshine".to_string()),
+                fix_label: Some(if has_service {
+                    "一键启动 Sunshine 服务".to_string()
+                } else {
+                    "一键启动便携版 Sunshine".to_string()
+                }),
+            });
+        } else {
+            local.push(DiagItem {
+                id: "sunshine_service".to_string(),
+                title: "Sunshine 被控端服务".to_string(),
+                severity: DiagSeverity::Ok,
+                summary: format!("Sunshine 正在运行（{}）", svc.state_text),
+                detail: tools_for_blocking.sunshine.path.clone().unwrap_or_default(),
+                fix_action: None,
+                fix_label: None,
+            });
+        }
+
+        // 5. GPU 与编码适配器检查（防范 Parsec/MuMu/GameViewer 虚拟显卡抢占）
+        let gpus = detect_gpus();
+        let virtual_gpus: Vec<String> = gpus
+            .iter()
+            .filter(|g| g.is_virtual)
+            .map(|g| g.name.clone())
+            .collect();
+        let best_gpu_opt = detect_primary_gpu();
+        let best_gpu_display = best_gpu_opt
+            .clone()
+            .unwrap_or_else(|| "未检测到独立显卡".to_string());
+
+        let current_conf_adapter = tools_for_blocking.sunshine.path.as_ref().and_then(|p| {
+            let conf_path = sunshine_config_dir(PathBuf::from(p).as_path()).join("sunshine.conf");
+            read_sunshine_conf(&conf_path)
+                .ok()
+                .and_then(|m| m.get("adapter_name").cloned())
         });
-    } else if !svc.running {
-        items.push(DiagItem {
-            id: "sunshine_service".to_string(),
-            title: "Sunshine 被控端服务".to_string(),
-            severity: DiagSeverity::Error,
-            summary: format!("Sunshine 已安装但未运行（{}）", svc.state_text),
-            detail: "启动 SunshineService 后方可接受 Moonlight 串流连接。".to_string(),
-            fix_action: Some("start_sunshine".to_string()),
-            fix_label: Some("一键启动 Sunshine 服务".to_string()),
+
+        let (adapter_sev, adapter_summary, adapter_fix) = match &current_conf_adapter {
+            Some(a) if is_virtual_adapter_name(a) => (
+                DiagSeverity::Error,
+                format!("Sunshine 选中了虚拟显卡「{a}」，会导致黑屏或编码失败"),
+                best_gpu_opt
+                    .as_ref()
+                    .map(|g| ("fix_adapter".to_string(), format!("修正为 {g}"))),
+            ),
+            Some(a) if !a.is_empty() => (
+                DiagSeverity::Ok,
+                format!("编码适配器已锁定为 {a}"),
+                None,
+            ),
+            _ if !virtual_gpus.is_empty() && tools_for_blocking.sunshine.found => (
+                DiagSeverity::Warn,
+                format!(
+                    "检测到 {} 块虚拟显卡，但 sunshine.conf 未锁定 adapter_name，建议显式指定 {best_gpu_display}",
+                    virtual_gpus.len()
+                ),
+                best_gpu_opt
+                    .as_ref()
+                    .map(|g| ("fix_adapter".to_string(), format!("锁定为 {g}"))),
+            ),
+            _ => (
+                DiagSeverity::Ok,
+                format!(
+                    "主显卡: {best_gpu_display}（虚拟显卡数: {}）",
+                    virtual_gpus.len()
+                ),
+                None,
+            ),
+        };
+
+        local.push(DiagItem {
+            id: "gpu_adapter".to_string(),
+            title: "GPU 编码适配器与虚拟显卡".to_string(),
+            severity: adapter_sev,
+            summary: adapter_summary,
+            detail: format!(
+                "物理/虚拟显卡列表: {}",
+                gpus.iter()
+                    .map(|g| format!("{}{}", g.name, if g.is_virtual { " [虚拟]" } else { "" }))
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ),
+            fix_action: adapter_fix.as_ref().map(|x| x.0.clone()),
+            fix_label: adapter_fix.map(|x| x.1),
         });
-    } else {
-        items.push(DiagItem {
-            id: "sunshine_service".to_string(),
-            title: "Sunshine 被控端服务".to_string(),
-            severity: DiagSeverity::Ok,
-            summary: "SunshineService 正在运行".to_string(),
-            detail: tools.sunshine.path.clone().unwrap_or_default(),
+
+        // 6. 客户端 HEVC 4:4:4 硬件解码评估
+        let lower_gpu = best_gpu_display.to_lowercase();
+        let likely_yuv444_hw = lower_gpu.contains("rtx 20")
+            || lower_gpu.contains("rtx 30")
+            || lower_gpu.contains("rtx 40")
+            || lower_gpu.contains("rtx 50")
+            || lower_gpu.contains("gtx 16")
+            || lower_gpu.contains("arc ")
+            || lower_gpu.contains("iris xe");
+        local.push(DiagItem {
+            id: "hevc_yuv444".to_string(),
+            title: "办公 4:4:4 硬解支持评估".to_string(),
+            severity: if likely_yuv444_hw {
+                DiagSeverity::Ok
+            } else {
+                DiagSeverity::Warn
+            },
+            summary: if likely_yuv444_hw {
+                format!("{best_gpu_display} 支持 HEVC 4:4:4 硬件解码，办公文字模式可全速开启")
+            } else {
+                format!("{best_gpu_display} 可能不支持 HEVC 4:4:4 硬解，若办公卡顿建议关闭 yuv444")
+            },
+            detail: "HEVC 4:4:4 可消除小字彩边；若解码端 CPU 占用过高可一键在办公预设关闭。"
+                .to_string(),
+            fix_action: if !likely_yuv444_hw {
+                Some("disable_office_yuv444".to_string())
+            } else {
+                None
+            },
+            fix_label: if !likely_yuv444_hw {
+                Some("办公预设关闭 YUV 4:4:4".to_string())
+            } else {
+                None
+            },
+        });
+
+        // 7. 端口占用检查
+        local.push(inspect_key_ports(agent_port));
+
+        // 8. 冲突软件与多虚拟网卡提示
+        let mut sys = System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let watched = [
+            "parsecd",
+            "gameviewer",
+            "rvpn",
+            "radmin",
+            "teamviewer",
+            "todesk",
+            "sunlogin",
+        ];
+        let mut running_conflicts: Vec<String> = Vec::new();
+        for proc in sys.processes().values() {
+            let name = proc.name().to_string_lossy().to_lowercase();
+            for w in watched {
+                if name.contains(w) && !running_conflicts.iter().any(|x| x == &name) {
+                    running_conflicts.push(name.clone());
+                }
+            }
+        }
+        local.push(DiagItem {
+            id: "conflict_software".to_string(),
+            title: "远程软件冲突与虚拟网卡".to_string(),
+            severity: if running_conflicts.is_empty() {
+                DiagSeverity::Ok
+            } else {
+                DiagSeverity::Warn
+            },
+            summary: if running_conflicts.is_empty() {
+                "未发现冲突的远程控制后台进程".to_string()
+            } else {
+                format!(
+                    "检测到其他远程/VPN 进程运行: {}",
+                    running_conflicts.join(", ")
+                )
+            },
+            detail: "RhineLink 一律使用 Tailscale 100.x IP 显式连接，可绕开多虚拟网卡 mDNS 干扰；若串流时画面异常可暂时退出同类虚拟屏远程软件。".to_string(),
             fix_action: None,
             fix_label: None,
         });
-    }
 
-    // 5. GPU 与编码适配器检查（防范 Parsec/MuMu/GameViewer 虚拟显卡抢占）
-    let gpus = detect_gpus();
-    let virtual_gpus: Vec<String> = gpus
-        .iter()
-        .filter(|g| g.is_virtual)
-        .map(|g| g.name.clone())
-        .collect();
-    let best_gpu = detect_primary_gpu().unwrap_or_else(|| "未检测到独立显卡".to_string());
+        // 9. Moonlight 客户端检查
+        local.push(DiagItem {
+            id: "moonlight_client".to_string(),
+            title: "Moonlight 客户端检测".to_string(),
+            severity: if tools_for_blocking.moonlight.found {
+                DiagSeverity::Ok
+            } else {
+                DiagSeverity::Error
+            },
+            summary: if tools_for_blocking.moonlight.found {
+                "已检测到 Moonlight.exe".to_string()
+            } else {
+                "未检测到 Moonlight".to_string()
+            },
+            detail: tools_for_blocking
+                .moonlight
+                .path
+                .unwrap_or_else(|| "请安装 Moonlight Qt 6.x 或使用内置离线版".to_string()),
+            fix_action: if !tools_for_blocking.moonlight.found {
+                Some("install_moonlight".to_string())
+            } else {
+                None
+            },
+            fix_label: if !tools_for_blocking.moonlight.found {
+                Some("通过 winget 安装 Moonlight".to_string())
+            } else {
+                None
+            },
+        });
 
-    let current_conf_adapter = tools.sunshine.path.as_ref().and_then(|p| {
-        let conf_path = sunshine_config_dir(PathBuf::from(p).as_path()).join("sunshine.conf");
-        read_sunshine_conf(&conf_path)
-            .ok()
-            .and_then(|m| m.get("adapter_name").cloned())
-    });
+        local
+    })
+    .await
+    .unwrap_or_default();
 
-    let (adapter_sev, adapter_summary, adapter_fix) = match &current_conf_adapter {
-        Some(a) if is_virtual_adapter_name(a) => (
-            DiagSeverity::Error,
-            format!("Sunshine 选中了虚拟显卡「{a}」，会导致黑屏或编码失败"),
-            Some(("fix_adapter".to_string(), format!("修正为 {best_gpu}"))),
-        ),
-        Some(a) if !a.is_empty() => (
-            DiagSeverity::Ok,
-            format!("编码适配器已锁定为 {a}"),
-            None,
-        ),
-        _ if !virtual_gpus.is_empty() && tools.sunshine.found => (
-            DiagSeverity::Warn,
-            format!(
-                "检测到 {} 块虚拟显卡，但 sunshine.conf 未锁定 adapter_name，建议显式指定 {best_gpu}",
-                virtual_gpus.len()
-            ),
-            Some(("fix_adapter".to_string(), format!("锁定为 {best_gpu}"))),
-        ),
-        _ => (
-            DiagSeverity::Ok,
-            format!("主显卡: {best_gpu}（虚拟显卡数: {}）", virtual_gpus.len()),
-            None,
-        ),
-    };
-
-    items.push(DiagItem {
-        id: "gpu_adapter".to_string(),
-        title: "GPU 编码适配器与虚拟显卡".to_string(),
-        severity: adapter_sev,
-        summary: adapter_summary,
-        detail: format!(
-            "物理/虚拟显卡列表: {}",
-            gpus.iter()
-                .map(|g| format!(
-                    "{}{}",
-                    g.name,
-                    if g.is_virtual { " [虚拟]" } else { "" }
-                ))
-                .collect::<Vec<_>>()
-                .join("、")
-        ),
-        fix_action: adapter_fix.as_ref().map(|x| x.0.clone()),
-        fix_label: adapter_fix.map(|x| x.1),
-    });
-
-    // 6. 客户端 HEVC 4:4:4 硬件解码评估
-    let lower_gpu = best_gpu.to_lowercase();
-    let likely_yuv444_hw = lower_gpu.contains("rtx 20")
-        || lower_gpu.contains("rtx 30")
-        || lower_gpu.contains("rtx 40")
-        || lower_gpu.contains("rtx 50")
-        || lower_gpu.contains("gtx 16")
-        || lower_gpu.contains("arc ")
-        || lower_gpu.contains("iris xe");
-    items.push(DiagItem {
-        id: "hevc_yuv444".to_string(),
-        title: "办公 4:4:4 硬解支持评估".to_string(),
-        severity: if likely_yuv444_hw {
-            DiagSeverity::Ok
-        } else {
-            DiagSeverity::Warn
-        },
-        summary: if likely_yuv444_hw {
-            format!("{best_gpu} 支持 HEVC 4:4:4 硬件解码，办公文字模式可全速开启")
-        } else {
-            format!("{best_gpu} 可能不支持 HEVC 4:4:4 硬解，若办公卡顿建议关闭 yuv444")
-        },
-        detail: if lower_gpu.contains("rtx 30") {
-            "提示：RTX 30 系列支持 HEVC 4:4:4 编解码，但不支持 AV1 硬件编码，主机端已默认使用 HEVC。".to_string()
-        } else {
-            "HEVC 4:4:4 可消除小字彩边；若解码端 CPU 占用过高可一键关闭。".to_string()
-        },
-        fix_action: if !likely_yuv444_hw {
-            Some("disable_office_yuv444".to_string())
-        } else {
-            None
-        },
-        fix_label: if !likely_yuv444_hw {
-            Some("办公预设关闭 YUV 4:4:4".to_string())
-        } else {
-            None
-        },
-    });
-
-    // 7. 端口占用检查
-    let port_check = inspect_key_ports(cfg.host.agent_port);
-    items.push(port_check);
-
-    // 8. 冲突软件与多虚拟网卡提示
-    let mut sys = System::new();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    let watched = ["parsecd", "gameviewer", "rvpn", "radmin", "teamviewer", "todesk", "sunlogin"];
-    let mut running_conflicts: Vec<String> = Vec::new();
-    for proc in sys.processes().values() {
-        let name = proc.name().to_string_lossy().to_lowercase();
-        for w in watched {
-            if name.contains(w) && !running_conflicts.iter().any(|x| x == &name) {
-                running_conflicts.push(name.clone());
-            }
-        }
-    }
-    items.push(DiagItem {
-        id: "conflict_software".to_string(),
-        title: "远程软件冲突与虚拟网卡".to_string(),
-        severity: if running_conflicts.is_empty() {
-            DiagSeverity::Ok
-        } else {
-            DiagSeverity::Warn
-        },
-        summary: if running_conflicts.is_empty() {
-            "未发现冲突的远程控制后台进程".to_string()
-        } else {
-            format!("检测到其他远程/VPN 进程运行: {}", running_conflicts.join(", "))
-        },
-        detail: "RhineLink 一律使用 Tailscale 100.x IP 显式连接，已绕开 Radmin VPN / VirtualBox 网卡引起的 mDNS 干扰；若串流时画面异常请暂时关闭同类虚拟屏远程软件。".to_string(),
-        fix_action: None,
-        fix_label: None,
-    });
-
-    // 9. Moonlight 客户端检查
-    items.push(DiagItem {
-        id: "moonlight_client".to_string(),
-        title: "Moonlight 客户端检测".to_string(),
-        severity: if tools.moonlight.found {
-            DiagSeverity::Ok
-        } else {
-            DiagSeverity::Error
-        },
-        summary: if tools.moonlight.found {
-            "已检测到 Moonlight.exe".to_string()
-        } else {
-            "未检测到 Moonlight".to_string()
-        },
-        detail: tools
-            .moonlight
-            .path
-            .unwrap_or_else(|| "请安装 Moonlight Qt 6.x".to_string()),
-        fix_action: if !tools.moonlight.found {
-            Some("install_moonlight".to_string())
-        } else {
-            None
-        },
-        fix_label: if !tools.moonlight.found {
-            Some("通过 winget 安装 Moonlight".to_string())
-        } else {
-            None
-        },
-    });
+    items.extend(local_items);
 
     DiagnosticsReport {
         generated_at: Local::now().to_rfc3339(),
@@ -404,8 +455,12 @@ pub async fn run_full_diagnostics(
 }
 
 fn inspect_key_ports(agent_port: u16) -> DiagItem {
-    let out = Command::new("netstat").args(["-ano", "-p", "TCP"]).output();
-    let Ok(out) = out else {
+    let mut cmd = Command::new(system32_exe("netstat.exe"));
+    cmd.args(["-ano", "-p", "TCP"]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let Ok(out) = cmd.output() else {
         return DiagItem {
             id: "port_check".to_string(),
             title: "关键端口检查".to_string(),
@@ -433,69 +488,109 @@ fn inspect_key_ports(agent_port: u16) -> DiagItem {
         title: "关键端口监听状态".to_string(),
         severity: DiagSeverity::Ok,
         summary: if listening.is_empty() {
-            "47100 / 47984 / 47989 / 47990 当前均未监听（无冲突占用）".to_string()
+            format!("{agent_port} / 47984 / 47989 / 47990 当前均未监听（无冲突占用）")
         } else {
             format!("当前活跃监听端口: {}", listening.join(", "))
         },
-        detail: "RhineLink Agent 使用 47100；Sunshine 使用 47984/47989/47990(仅本机)/48010 与 UDP 47998-48000。".to_string(),
+        detail: format!(
+            "RhineLink Agent 使用 {agent_port}；Sunshine 使用 47984/47989/47990(仅本机)/48010 与 UDP 47998-48000。"
+        ),
         fix_action: Some("tighten_firewall".to_string()),
         fix_label: Some("收紧防火墙仅允许 Tailscale 网段".to_string()),
     }
 }
 
-/// 导出脱敏后的诊断压缩包 `rhinelink-diag-YYYYMMDD-HHMMSS.zip`
+fn read_tail_capped(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    if len > max_bytes {
+        f.seek(SeekFrom::End(-(max_bytes as i64)))?;
+    }
+    let mut buf = Vec::new();
+    f.take(max_bytes).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// 导出脱敏后的诊断压缩包 `rhinelink-diag-YYYYMMDD-HHMMSS.zip`（全部 I/O 与压缩运行在阻塞线程池，严格脱敏）
 pub async fn export_diagnostics_zip(
     cfg: &AppConfig,
     report: &DiagnosticsReport,
 ) -> AppResult<String> {
-    let downloads = std::env::var("USERPROFILE")
-        .map(|u| PathBuf::from(u).join("Downloads"))
-        .unwrap_or_else(|_| app_data_dir());
-    fs::create_dir_all(&downloads)?;
+    let cfg_owned = cfg.clone();
+    let report_owned = report.clone();
 
-    let filename = format!(
-        "rhinelink-diag-{}.zip",
-        Local::now().format("%Y%m%d-%H%M%S")
-    );
-    let zip_path = downloads.join(filename);
-    let file = File::create(&zip_path)?;
-    let mut zip = zip::ZipWriter::new(file);
-    let opts = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+    tokio::task::spawn_blocking(move || -> AppResult<String> {
+        let downloads = std::env::var("USERPROFILE")
+            .map(|u| PathBuf::from(u).join("Downloads"))
+            .unwrap_or_else(|_| app_data_dir());
+        fs::create_dir_all(&downloads)?;
 
-    // 1. 写入诊断报告 JSON
-    zip.start_file("diagnostics.json", opts)
-        .map_err(|e| crate::error::AppError::Other(e.to_string()))?;
-    zip.write_all(serde_json::to_string_pretty(report)?.as_bytes())?;
+        let filename = format!(
+            "rhinelink-diag-{}.zip",
+            Local::now().format("%Y%m%d-%H%M%S")
+        );
+        let zip_path = downloads.join(filename);
+        let file = File::create(&zip_path)?;
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
 
-    // 2. 写入脱敏后的配置（隐藏互信客户端公钥与本机敏感字段）
-    let mut sanitized = cfg.clone();
-    for tc in &mut sanitized.trusted_clients {
-        tc.public_key_b64 = "<REDACTED>".to_string();
-    }
-    zip.start_file("config.sanitized.toml", opts)
-        .map_err(|e| crate::error::AppError::Other(e.to_string()))?;
-    let toml_str = toml::to_string_pretty(&sanitized).unwrap_or_default();
-    zip.write_all(toml_str.as_bytes())?;
+        // 1. 写入诊断报告 JSON
+        zip.start_file("diagnostics.json", opts)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        zip.write_all(serde_json::to_string_pretty(&report_owned)?.as_bytes())?;
 
-    // 3. 打包最近 3 个日志文件
-    let logs = log_dir();
-    if let Ok(entries) = fs::read_dir(&logs) {
-        let mut files: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .collect();
-        files.sort();
-        for p in files.into_iter().rev().take(3) {
-            if let (Some(name), Ok(bytes)) = (p.file_name().and_then(|n| n.to_str()), fs::read(&p)) {
-                let _ = zip.start_file(format!("logs/{name}"), opts);
-                let _ = zip.write_all(&bytes);
+        // 2. 写入脱敏后的配置（隐藏公钥、设备 MAC/IP、用户目录、Sunshine 用户名及镜像凭据）
+        let mut sanitized = cfg_owned;
+        for tc in &mut sanitized.trusted_clients {
+            tc.public_key_b64 = "<REDACTED>".to_string();
+        }
+        for dev in &mut sanitized.devices {
+            if !dev.mac.is_empty() {
+                dev.mac = "<REDACTED>".to_string();
+            }
+            dev.ts_ip = "<REDACTED_IP>".to_string();
+            if !dev.wol_relay.is_empty() {
+                dev.wol_relay = "<REDACTED>".to_string();
             }
         }
-    }
+        sanitized.host.sunshine_user = "<REDACTED>".to_string();
+        sanitized.host.download_dir = "<REDACTED_DIR>".to_string();
+        sanitized.host.allowed_download_roots = vec!["<REDACTED_ROOTS>".to_string()];
+        if !sanitized.github_mirror.is_empty() {
+            sanitized.github_mirror = "<REDACTED_URL>".to_string();
+        }
 
-    zip.finish()
-        .map_err(|e| crate::error::AppError::Other(e.to_string()))?;
-    Ok(zip_path.to_string_lossy().to_string())
+        zip.start_file("config.sanitized.toml", opts)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        let toml_str = toml::to_string_pretty(&sanitized).unwrap_or_default();
+        zip.write_all(toml_str.as_bytes())?;
+
+        // 3. 打包最近 3 个日志文件（单文件上限 2 MiB 尾部截取，检查 start_file 返回值防损坏归档）
+        let logs = log_dir();
+        if let Ok(entries) = fs::read_dir(&logs) {
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            files.sort();
+            for p in files.into_iter().rev().take(3) {
+                if let (Some(name), Ok(bytes)) = (
+                    p.file_name().and_then(|n| n.to_str()),
+                    read_tail_capped(&p, MAX_DIAG_LOG_TAIL_BYTES),
+                ) {
+                    if zip.start_file(format!("logs/{name}"), opts).is_ok() {
+                        let _ = zip.write_all(&bytes);
+                    }
+                }
+            }
+        }
+
+        zip.finish()
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        Ok(zip_path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("导出诊断包线程异常: {e}")))?
 }

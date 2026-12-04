@@ -3,7 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use rhinelink_lib::agent::auth::{DeviceIdentity, NonceReplayGuard};
 use rhinelink_lib::agent::routes::{
     build_router, resolve_trust_request, AgentState, MAX_CONCURRENT_DOWNLOADS,
-    MAX_CONCURRENT_UPLOADS,
+    MAX_CONCURRENT_UPLOADS, MAX_CONCURRENT_WS,
 };
 use rhinelink_lib::agent::server::AgentServerController;
 use rhinelink_lib::agent::ws::WsMessage;
@@ -31,8 +31,10 @@ fn make_state(cfg: AppConfig, host_id: Arc<DeviceIdentity>) -> AgentState {
         trust_rate_limit: Arc::new(RwLock::new(HashMap::new())),
         download_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
         upload_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOADS)),
+        ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS)),
         ws_tx,
         clipboard: ClipboardSyncHandle::new(None),
+        managed_sunshine: Arc::new(rhinelink_lib::runtime::ManagedSunshineRunner::default()),
         app_handle: None,
     }
 }
@@ -209,7 +211,7 @@ async fn agent_security_boundaries_end_to_end() {
     assert_eq!(bad_range_resp.status().as_u16(), 416);
 
     // 9. 恶意 WebSocket 连续发 5 条非法 JSON 后，服务端主动断开连接
-    let ws_url = agent_client.signed_ws_url("127.0.0.1", addr.port());
+    let ws_url = agent_client.signed_ws_url("127.0.0.1", addr.port()).unwrap();
     let (mut ws, _) = connect_async(&ws_url).await.expect("ws connect");
     for _ in 0..6 {
         let _ = ws.send(Message::Text("not-valid-json{{{".into())).await;

@@ -3,8 +3,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 /// WebSocket 单条消息硬上限：14 MiB（足以容纳 10MB PNG 的 Base64 + JSON 封装）
 pub const MAX_WS_MESSAGE_BYTES: usize = 14 * 1024 * 1024;
@@ -84,14 +85,37 @@ impl WsRateLimiter {
 
 pub fn validate_ws_message_bounds(msg: &WsMessage) -> Result<(), &'static str> {
     match msg {
-        WsMessage::Clipboard { format, data, .. } => match format.as_str() {
-            "text" if data.len() > 1024 * 1024 => Err("剪贴板文本超过 1MB 上限"),
-            "image/png" if data.len() > MAX_WS_MESSAGE_BYTES => Err("剪贴板图片消息超过大小上限"),
-            "text" | "image/png" => Ok(()),
-            _ => Err("不支持的剪贴板格式"),
-        },
-        WsMessage::Notify { text, .. } if text.len() > 4096 => Err("通知文本过长"),
-        _ => Ok(()),
+        WsMessage::Clipboard {
+            format, data, hash, ..
+        } => {
+            if hash.len() > 128 {
+                return Err("剪贴板 hash 字段过长");
+            }
+            match format.as_str() {
+                "text" if data.len() > 1024 * 1024 => Err("剪贴板文本超过 1MB 上限"),
+                "image/png" if data.len() > MAX_WS_MESSAGE_BYTES => {
+                    Err("剪贴板图片消息超过大小上限")
+                }
+                "text" | "image/png" => Ok(()),
+                _ => Err("不支持的剪贴板格式"),
+            }
+        }
+        WsMessage::Status { app, .. } => {
+            if app.as_deref().map_or(0, str::len) > 256 {
+                return Err("状态 app 名称过长");
+            }
+            Ok(())
+        }
+        WsMessage::Notify { level, text } => {
+            if !matches!(level.as_str(), "info" | "warn" | "error") {
+                return Err("不支持的通知级别");
+            }
+            if text.len() > 4096 {
+                return Err("通知文本过长");
+            }
+            Ok(())
+        }
+        WsMessage::Ping { .. } | WsMessage::Pong { .. } => Ok(()),
     }
 }
 
@@ -104,8 +128,10 @@ pub async fn handle_agent_ws(
     let mut rx = tx.subscribe();
 
     let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<CloseFrame>();
+    // 仅发给当前连接的单播队列（用于 Pong 回复，绝不全局广播放大流量）
+    let (direct_tx, mut direct_rx) = mpsc::channel::<WsMessage>(32);
 
-    let send_task = tokio::spawn(async move {
+    let mut send_task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 frame = &mut close_rx => {
@@ -113,6 +139,20 @@ pub async fn handle_agent_ws(
                         let _ = sender.send(Message::Close(Some(cf))).await;
                     }
                     break;
+                }
+                direct = direct_rx.recv() => {
+                    match direct {
+                        Some(msg) => {
+                            if let Ok(json) = serde_json::to_string(&msg) {
+                                if json.len() <= MAX_WS_MESSAGE_BYTES
+                                    && sender.send(Message::Text(json.into())).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        None => break,
+                    }
                 }
                 recv = rx.recv() => {
                     match recv {
@@ -136,8 +176,8 @@ pub async fn handle_agent_ws(
         }
     });
 
-    let tx_reply = tx.clone();
-    let recv_task = tokio::spawn(async move {
+    let on_clip = Arc::new(on_remote_clipboard);
+    let mut recv_task = tokio::spawn(async move {
         let mut limiter = WsRateLimiter::new(WS_RATE_WINDOW, WS_MAX_MSGS_PER_WINDOW);
         let mut consecutive_errors: u32 = 0;
 
@@ -182,7 +222,7 @@ pub async fn handle_agent_ws(
                             consecutive_errors = 0;
                             match parsed {
                                 WsMessage::Ping { t } => {
-                                    let _ = tx_reply.send(WsMessage::Pong { t });
+                                    let _ = direct_tx.try_send(WsMessage::Pong { t });
                                 }
                                 WsMessage::Clipboard {
                                     seq,
@@ -190,11 +230,17 @@ pub async fn handle_agent_ws(
                                     data,
                                     hash,
                                 } => {
-                                    on_remote_clipboard(format, data, hash, seq);
+                                    // 剪贴板 PNG 解码与 Win32 API 放入阻塞线程池，绝不卡死 Tokio worker
+                                    let cb = on_clip.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        cb(format, data, hash, seq);
+                                    })
+                                    .await;
                                 }
-                                other => {
-                                    let _ = tx_reply.send(other);
-                                }
+                                // 禁止客户端伪造 Status / Notify / Pong 回灌全局广播通道（防广播内存放大与伪造）
+                                WsMessage::Status { .. }
+                                | WsMessage::Notify { .. }
+                                | WsMessage::Pong { .. } => {}
                             }
                         }
                         Err(e) => {
@@ -231,8 +277,20 @@ pub async fn handle_agent_ws(
     });
 
     tokio::select! {
-        _ = send_task => {},
-        _ = recv_task => {},
+        _ = &mut send_task => {
+            recv_task.abort();
+            let _ = recv_task.await;
+        }
+        _ = &mut recv_task => {
+            // 给 send_task 最多 500ms 发送 CloseFrame，随后强制终止防泄漏
+            if tokio::time::timeout(Duration::from_millis(500), &mut send_task)
+                .await
+                .is_err()
+            {
+                send_task.abort();
+                let _ = send_task.await;
+            }
+        }
     }
 }
 
@@ -252,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn ws_bounds_rejects_oversized_clipboard_text() {
+    fn ws_bounds_rejects_oversized_fields() {
         let huge = WsMessage::Clipboard {
             seq: 1,
             format: "text".to_string(),
@@ -260,5 +318,27 @@ mod tests {
             hash: String::new(),
         };
         assert!(validate_ws_message_bounds(&huge).is_err());
+
+        let huge_app = WsMessage::Status {
+            streaming: true,
+            app: Some("x".repeat(512)),
+            gpu: None,
+            encoder_ms: None,
+        };
+        assert!(validate_ws_message_bounds(&huge_app).is_err());
+
+        let bad_level = WsMessage::Notify {
+            level: "evil".to_string(),
+            text: "hi".to_string(),
+        };
+        assert!(validate_ws_message_bounds(&bad_level).is_err());
+
+        let huge_hash = WsMessage::Clipboard {
+            seq: 2,
+            format: "text".to_string(),
+            data: "ok".to_string(),
+            hash: "h".repeat(256),
+        };
+        assert!(validate_ws_message_bounds(&huge_hash).is_err());
     }
 }

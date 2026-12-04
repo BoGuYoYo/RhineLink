@@ -4,6 +4,7 @@ use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -200,11 +201,8 @@ impl AppConfig {
     }
 
     pub fn upsert_device(&mut self, device: SavedDevice) {
-        if let Some(existing) = self.devices.iter_mut().find(|d| d.ts_ip == device.ts_ip) {
-            *existing = device;
-        } else {
-            self.devices.push(device);
-        }
+        self.devices.retain(|d| d.ts_ip != device.ts_ip);
+        self.devices.insert(0, device);
     }
 }
 
@@ -240,8 +238,13 @@ pub fn load_or_create_config() -> AppResult<AppConfig> {
 pub fn load_or_create_config_at(path: &Path) -> AppResult<AppConfig> {
     let bak_path = backup_path_for(path);
     if path.exists() {
-        let content = fs::read_to_string(path)?;
-        match toml::from_str::<AppConfig>(&content) {
+        let primary_res = fs::read_to_string(path)
+            .map_err(|e| format!("读取主配置失败: {e}"))
+            .and_then(|content| {
+                toml::from_str::<AppConfig>(&content).map_err(|e| format!("解析主配置失败: {e}"))
+            });
+
+        match primary_res {
             Ok(mut cfg) => {
                 if cfg.profile.is_empty() {
                     cfg.profile = builtin_profiles();
@@ -249,12 +252,12 @@ pub fn load_or_create_config_at(path: &Path) -> AppResult<AppConfig> {
                 return Ok(cfg);
             }
             Err(primary_err) => {
-                // 若主配置因异常断电损坏，自动尝试从 .bak 备份恢复
+                // 主配置读取失败（含非法 UTF-8 截断）或 TOML 损坏时，自动尝试从 .bak 恢复
                 if bak_path.is_file() {
                     if let Ok(bak_content) = fs::read_to_string(&bak_path) {
                         if let Ok(mut recovered) = toml::from_str::<AppConfig>(&bak_content) {
                             tracing::warn!(
-                                "主配置 {} 解析失败 ({primary_err})，已从备份 {} 自动恢复",
+                                "主配置 {} 损坏 ({primary_err})，已从备份 {} 自动恢复",
                                 path.display(),
                                 bak_path.display()
                             );
@@ -266,7 +269,7 @@ pub fn load_or_create_config_at(path: &Path) -> AppResult<AppConfig> {
                         }
                     }
                 }
-                return Err(AppError::Config(format!("解析 config.toml 失败: {primary_err}")));
+                return Err(AppError::Config(format!("加载 config.toml 失败: {primary_err}")));
             }
         }
     } else if bak_path.is_file() {
@@ -297,12 +300,23 @@ pub fn save_config(cfg: &AppConfig) -> AppResult<()> {
     save_config_at(&config_path(), cfg)
 }
 
-/// 原子写入配置：写入同目录临时文件 -> flush + sync_all -> 保留 .bak 备份 -> 原子替换目标文件
+fn config_save_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// 原子写入配置：进程级互斥串行 -> 同目录临时文件 flush + sync_all -> 原子更新 .bak -> 原子替换目标文件
 pub fn save_config_at(path: &Path, cfg: &AppConfig) -> AppResult<()> {
     use std::io::Write;
 
+    let _guard = config_save_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
     let rendered = toml::to_string_pretty(cfg)
         .map_err(|e| AppError::Config(format!("序列化 config.toml 失败: {e}")))?;
@@ -325,10 +339,28 @@ pub fn save_config_at(path: &Path, cfg: &AppConfig) -> AppResult<()> {
         return Err(e);
     }
 
-    // 保留上一份有效配置作为 .bak 备份
+    // 仅在旧主配置可正常解析为 AppConfig 时原子更新 .bak 备份，避免损坏主配置污染有效备份
     if path.is_file() {
         let bak_path = backup_path_for(path);
-        let _ = fs::copy(path, &bak_path);
+        let bak_tmp = path.with_file_name(format!(
+            ".config-bak.{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        if let Ok(prev_text) = fs::read_to_string(path) {
+            if toml::from_str::<AppConfig>(&prev_text).is_ok() {
+                let bak_ok = (|| -> AppResult<()> {
+                    let mut f = fs::File::create(&bak_tmp)?;
+                    f.write_all(prev_text.as_bytes())?;
+                    f.flush()?;
+                    f.sync_all()?;
+                    atomic_replace_file(&bak_tmp, &bak_path)?;
+                    Ok(())
+                })();
+                if bak_ok.is_err() {
+                    let _ = fs::remove_file(&bak_tmp);
+                }
+            }
+        }
     }
 
     if let Err(e) = atomic_replace_file(&tmp_path, path) {
@@ -368,10 +400,13 @@ fn atomic_replace_file(src: &Path, dst: &Path) -> AppResult<()> {
 pub fn expand_env_path(raw: &str) -> PathBuf {
     let mut s = raw.to_string();
     for var in ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "TEMP"] {
-        let token = format!("%{var}%");
-        if s.contains(&token) {
+        let needle = format!("%{var}%");
+        let needle_lower = needle.to_ascii_lowercase();
+        while let Some(pos) = s.to_ascii_lowercase().find(&needle_lower) {
             if let Ok(val) = std::env::var(var) {
-                s = s.replace(&token, &val);
+                s.replace_range(pos..pos + needle.len(), &val);
+            } else {
+                break;
             }
         }
     }
@@ -429,6 +464,44 @@ mod tests {
         let recovered = load_or_create_config_at(&cfg_file).expect("should recover from .bak");
         assert_eq!(recovered.host.adapter_name, "NVIDIA GeForce RTX 3070");
 
+        // 模拟写入中断导致主配置出现非法 UTF-8 截断字节，同样必须从 .bak 恢复
+        fs::write(&cfg_file, &[0xFF, 0xFE, 0x80, 0x99]).unwrap();
+        let recovered_utf8 =
+            load_or_create_config_at(&cfg_file).expect("should recover from invalid UTF-8 via .bak");
+        assert_eq!(recovered_utf8.host.adapter_name, "NVIDIA GeForce RTX 3070");
+
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upsert_device_keeps_most_recent_at_index_zero() {
+        let mut cfg = AppConfig::default();
+        cfg.upsert_device(SavedDevice {
+            name: "First".to_string(),
+            ts_ip: "100.64.0.1".to_string(),
+            mac: String::new(),
+            wol_relay: String::new(),
+            last_profile: "office".to_string(),
+            last_connected_at: None,
+        });
+        cfg.upsert_device(SavedDevice {
+            name: "Second".to_string(),
+            ts_ip: "100.64.0.2".to_string(),
+            mac: String::new(),
+            wol_relay: String::new(),
+            last_profile: "game".to_string(),
+            last_connected_at: None,
+        });
+        assert_eq!(cfg.devices[0].name, "Second");
+        cfg.upsert_device(SavedDevice {
+            name: "First-Updated".to_string(),
+            ts_ip: "100.64.0.1".to_string(),
+            mac: String::new(),
+            wol_relay: String::new(),
+            last_profile: "office".to_string(),
+            last_connected_at: None,
+        });
+        assert_eq!(cfg.devices.len(), 2);
+        assert_eq!(cfg.devices[0].name, "First-Updated");
     }
 }

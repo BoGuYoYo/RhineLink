@@ -18,17 +18,19 @@ pub fn validate_conf_key(key: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// 校验 sunshine.conf 的键值（严禁换行、回车、空字符及任意控制字符，防止配置行注入）
+/// 校验 sunshine.conf 的键值（严禁换行、回车、控制字符、行内注释 `#` 及未闭合多行列表 `[` 注入）
 pub fn validate_conf_value(val: &str) -> AppResult<()> {
     if val.len() > 512 {
-        return Err(AppError::InvalidInput("sunshine.conf 配置值长度超出 512 字符上限".to_string()));
+        return Err(AppError::InvalidInput(
+            "sunshine.conf 配置值长度超出 512 字符上限".to_string(),
+        ));
     }
     if val
         .chars()
-        .any(|c| c == '\n' || c == '\r' || c == '\0' || c.is_control())
+        .any(|c| c == '\n' || c == '\r' || c == '\0' || c.is_control() || c == '#' || c == '[' || c == ']')
     {
         return Err(AppError::InvalidInput(
-            "sunshine.conf 配置值包含非法换行或控制字符，已拒绝写入".to_string(),
+            "sunshine.conf 配置值包含非法换行、注释符、括号或控制字符，已拒绝写入".to_string(),
         ));
     }
     Ok(())
@@ -140,9 +142,8 @@ pub fn build_recommended_conf(
     if !adapter_name.trim().is_empty() {
         map.insert("adapter_name".to_string(), adapter_name.trim().to_string());
     }
-    if !output_name.trim().is_empty() {
-        map.insert("output_name".to_string(), output_name.trim().to_string());
-    }
+    // 始终显式写入 output_name（空字符串表示清空历史绑定并恢复自动主显示器）
+    map.insert("output_name".to_string(), output_name.trim().to_string());
     map
 }
 
@@ -184,5 +185,9 @@ mod tests {
         let mut bad_key = BTreeMap::new();
         bad_key.insert("bad key=1".to_string(), "val".to_string());
         assert!(merge_sunshine_conf("", &bad_key).is_err());
+
+        // 拒绝 `#` 行内注释和未闭合 `[` 多行吞噬注入
+        assert!(validate_conf_value("foo # comment").is_err());
+        assert!(validate_conf_value("[unclosed").is_err());
     }
 }

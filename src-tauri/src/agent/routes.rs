@@ -1,6 +1,7 @@
 use crate::agent::auth::{
-    compute_trust_code, validate_public_key_and_id, verify_signed_request, AuthHeaders,
-    DeviceIdentity, NonceReplayGuard, SIGNED_EXTRA_HEADERS,
+    compute_trust_code, precheck_auth_headers, validate_public_key_and_id,
+    verify_signed_request_for_host, AuthHeaders, DeviceIdentity, NonceReplayGuard,
+    SIGNED_EXTRA_HEADERS,
 };
 use crate::agent::ws::{handle_agent_ws, WsMessage, MAX_WS_MESSAGE_BYTES};
 use crate::clipboard::ClipboardSyncHandle;
@@ -9,6 +10,7 @@ use crate::display::{enumerate_displays, DisplayInfo};
 use crate::elevate::{run_or_elevate, ElevatedTask};
 use crate::paths::{detect_all_tools, sunshine_config_dir};
 use crate::power::{execute_power_action, PowerAction};
+use crate::runtime::ManagedSunshineRunner;
 use crate::sunshine::api::SunshineClient;
 use crate::sunshine::conf::validate_conf_value;
 use crate::sunshine::installer::query_sunshine_service;
@@ -33,6 +35,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::{broadcast, Semaphore};
@@ -43,7 +46,10 @@ pub const TRUST_RATE_WINDOW_SECS: i64 = 300;
 pub const TRUST_RATE_MAX_PER_IP: usize = 5;
 pub const MAX_CONCURRENT_DOWNLOADS: usize = 4;
 pub const MAX_CONCURRENT_UPLOADS: usize = 8;
+pub const MAX_CONCURRENT_WS: usize = 16;
 pub const MAX_DOWNLOAD_BYTES: u64 = MAX_FILE_BYTES; // 16 GiB 流式下载上限
+const MAX_NON_UPLOAD_BODY_BYTES: usize = 128 * 1024; // 普通控制 API 最大请求体 128 KiB
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_STREAM_BUF_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,14 +70,16 @@ pub struct AgentState {
     pub config: Arc<RwLock<AppConfig>>,
     pub identity: Arc<DeviceIdentity>,
     pub replay_guard: Arc<NonceReplayGuard>,
-    /// 以 request_id 为主键，避免同一 key_id 的新请求覆盖旧请求
+    /// 以 request_id 为主键，同一 key_id 重新发起时自动替换旧挂起记录防队列耗尽
     pub pending_trusts: Arc<RwLock<HashMap<String, PendingTrustRequest>>>,
     /// 按远程 IP 记录最近互信请求时间戳，防止公开接口被刷爆弹窗
     pub trust_rate_limit: Arc<RwLock<HashMap<IpAddr, VecDeque<i64>>>>,
     pub download_semaphore: Arc<Semaphore>,
     pub upload_semaphore: Arc<Semaphore>,
+    pub ws_semaphore: Arc<Semaphore>,
     pub ws_tx: broadcast::Sender<WsMessage>,
     pub clipboard: Arc<ClipboardSyncHandle>,
+    pub managed_sunshine: Arc<ManagedSunshineRunner>,
     pub app_handle: Option<AppHandle>,
 }
 
@@ -128,32 +136,23 @@ async fn tailscale_ip_guard(
 }
 
 /// Ed25519 请求签名验证中间件：
-/// 覆盖完整 URI（path + query）、规范化上传/控制头（X-Upload-*/X-Chunk-*/X-Total-*）与 Body。
+/// 1. 在读取任何请求体字节之前，先完成 X-RL-* 头解析、时间戳、目标主机绑定与受信任客户端前置校验（防未鉴权大包 RAM DoS）；
+/// 2. 仅 `/v1/files/upload` 允许 4 MiB 分片且先抢占 upload_semaphore，其余接口请求体硬限 128 KiB，并强制 30s 读取超时；
+/// 3. 签名覆盖完整 URI（path + query）、规范化上传/控制头与 Body。
 async fn ed25519_auth_middleware(
     State(state): State<AgentState>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
     let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
     let path_and_query = req
         .uri()
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
-        .unwrap_or_else(|| req.uri().path().to_string());
+        .unwrap_or_else(|| path.clone());
     let query = req.uri().query().unwrap_or("").to_string();
     let headers = req.headers().clone();
-
-    let (mut parts, body) = req.into_parts();
-    let body_bytes = match to_bytes(body, CHUNK_SIZE_BYTES + 64 * 1024).await {
-        Ok(b) => b,
-        Err(e) => {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(serde_json::json!({ "error": format!("请求体过大: {e}") })),
-            )
-                .into_response();
-        }
-    };
 
     let auth_headers = match extract_auth_headers(&headers, &query) {
         Some(h) => h,
@@ -170,11 +169,70 @@ async fn ed25519_auth_middleware(
     let trusted = state
         .config
         .read()
-        .map(|c| c.trusted_clients.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|e| e.into_inner())
+        .trusted_clients
+        .clone();
     let now = Utc::now().timestamp();
 
-    let verified_peer = match verify_signed_request(
+    // 前置校验：在读取 body 前即拦截未知客户端、超时时间戳、跨主机重放
+    if let Err(e) = precheck_auth_headers(
+        &trusted,
+        &auth_headers,
+        &extra_signed_headers,
+        Some(&state.identity.key_id),
+        now,
+    ) {
+        tracing::warn!("Agent 前置鉴权拒绝 ({method} {path_and_query}): {e}");
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    let is_upload = method == "POST" && path == "/v1/files/upload";
+    let _upload_permit = if is_upload {
+        match state.upload_semaphore.clone().try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({ "error": "并发上传数已达上限，请稍后重试" })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+
+    let body_limit = if is_upload {
+        CHUNK_SIZE_BYTES + 64 * 1024
+    } else {
+        MAX_NON_UPLOAD_BODY_BYTES
+    };
+
+    let (mut parts, body) = req.into_parts();
+    let body_bytes = match tokio::time::timeout(BODY_READ_TIMEOUT, to_bytes(body, body_limit)).await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({ "error": format!("请求体过大: {e}") })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(serde_json::json!({ "error": "读取请求体超时" })),
+            )
+                .into_response();
+        }
+    };
+
+    let verified_peer = match verify_signed_request_for_host(
         &trusted,
         &state.replay_guard,
         &method,
@@ -182,6 +240,7 @@ async fn ed25519_auth_middleware(
         &extra_signed_headers,
         &body_bytes,
         &auth_headers,
+        Some(&state.identity.key_id),
         now,
     ) {
         Ok(peer) => peer,
@@ -294,18 +353,31 @@ async fn hello_authed_handler(
     State(state): State<AgentState>,
     Extension(_peer): Extension<TrustedPeer>,
 ) -> Json<AgentHelloInfo> {
-    let cfg = state.config.read().unwrap().clone();
+    let adapter_name = state
+        .config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .host
+        .adapter_name
+        .clone();
+    let managed_running = state.managed_sunshine.is_running();
+
+    let (sunshine_ready, mac_address, gpu_name) = tokio::task::spawn_blocking(move || {
+        let svc_running = query_sunshine_service().running || managed_running;
+        let mac = get_primary_mac_address();
+        let gpu = if !adapter_name.is_empty() {
+            Some(adapter_name)
+        } else {
+            crate::display::detect_primary_gpu()
+        };
+        (svc_running, mac, gpu)
+    })
+    .await
+    .unwrap_or((managed_running, None, None));
+
     let hostname = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "RhineLink-Host".to_string());
-
-    let sunshine_ready = query_sunshine_service().running;
-    let mac_address = get_primary_mac_address();
-    let gpu_name = if !cfg.host.adapter_name.is_empty() {
-        Some(cfg.host.adapter_name.clone())
-    } else {
-        crate::display::detect_primary_gpu()
-    };
 
     Json(AgentHelloInfo {
         hostname,
@@ -341,17 +413,20 @@ async fn trust_request_handler(
     let now = Utc::now().timestamp();
 
     {
-        let mut rl = state.trust_rate_limit.write().unwrap();
+        let mut rl = state
+            .trust_rate_limit
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if rl.len() > 256 {
             rl.retain(|_, q| {
                 q.back()
-                    .map(|&t| now - t <= TRUST_RATE_WINDOW_SECS)
+                    .map(|&t| now.saturating_sub(t) <= TRUST_RATE_WINDOW_SECS)
                     .unwrap_or(false)
             });
         }
         let queue = rl.entry(addr.ip()).or_default();
         while let Some(&front) = queue.front() {
-            if now - front > TRUST_RATE_WINDOW_SECS {
+            if now.saturating_sub(front) > TRUST_RATE_WINDOW_SECS {
                 queue.pop_front();
             } else {
                 break;
@@ -378,6 +453,28 @@ async fn trust_request_handler(
         }
     };
 
+    // 已经互信的设备不再重复入队弹窗
+    let already_trusted = state
+        .config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .trusted_clients
+        .iter()
+        .any(|p| p.key_id == derived_key_id);
+    if already_trusted {
+        let code = compute_trust_code(body.public_key_b64.trim(), &state.identity.public_key_b64);
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "request_id": "",
+                "host_public_key_b64": state.identity.public_key_b64,
+                "verification_code": code,
+                "status": "already_trusted"
+            })),
+        )
+            .into_response();
+    }
+
     let clean_name = body.client_name.trim();
     if clean_name.is_empty()
         || clean_name.chars().count() > 64
@@ -394,7 +491,7 @@ async fn trust_request_handler(
     let code = compute_trust_code(body.public_key_b64.trim(), &state.identity.public_key_b64);
     let pending = PendingTrustRequest {
         request_id: req_id.clone(),
-        key_id: derived_key_id,
+        key_id: derived_key_id.clone(),
         client_name: clean_name.to_string(),
         public_key_b64: body.public_key_b64.trim().to_string(),
         verification_code: code.clone(),
@@ -405,8 +502,13 @@ async fn trust_request_handler(
     };
 
     {
-        let mut map = state.pending_trusts.write().unwrap();
+        let mut map = state
+            .pending_trusts
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         prune_expired_trusts(&mut map, now);
+        // 同一 key_id 去重替换，防止少量节点占满 MAX_PENDING_TRUSTS 队列
+        map.retain(|_, r| r.key_id != derived_key_id);
         if map.len() >= MAX_PENDING_TRUSTS {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -447,13 +549,17 @@ async fn trust_status_handler(
     let trusted = state
         .config
         .read()
-        .map(|c| c.trusted_clients.iter().any(|p| p.key_id == q.key_id))
-        .unwrap_or(false);
-    let pending = {
-        let mut map = state.pending_trusts.write().unwrap();
-        prune_expired_trusts(&mut map, now);
-        map.values().any(|r| r.key_id == q.key_id)
-    };
+        .unwrap_or_else(|e| e.into_inner())
+        .trusted_clients
+        .iter()
+        .any(|p| p.key_id == q.key_id);
+    // 公开 GET 仅使用读锁，避免写锁竞争
+    let pending = state
+        .pending_trusts
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .any(|r| r.key_id == q.key_id && now <= r.expires_at_ts);
     let status = if trusted {
         "trusted"
     } else if pending {
@@ -471,7 +577,10 @@ pub fn resolve_trust_request(
 ) -> Result<(), String> {
     let now = Utc::now().timestamp();
     let pending = {
-        let mut map = state.pending_trusts.write().map_err(|_| "锁异常".to_string())?;
+        let mut map = state
+            .pending_trusts
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         prune_expired_trusts(&mut map, now);
         map.remove(request_id)
     };
@@ -481,33 +590,40 @@ pub fn resolve_trust_request(
     }
 
     let req = pending.ok_or_else(|| "互信请求不存在或已超过 5 分钟有效期".to_string())?;
-    let mut cfg = state.config.write().map_err(|_| "配置锁异常".to_string())?;
-    cfg.trusted_clients.retain(|c| c.key_id != req.key_id);
-    cfg.trusted_clients.push(TrustedPeer {
+    let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
+    let mut next = cfg.clone();
+    next.trusted_clients.retain(|c| c.key_id != req.key_id);
+    next.trusted_clients.push(TrustedPeer {
         key_id: req.key_id,
         name: req.client_name,
         public_key_b64: req.public_key_b64,
         added_at: Utc::now().to_rfc3339(),
     });
-    save_config(&cfg).map_err(|e| e.to_string())?;
+    // 先落盘成功再提交内存态，避免失败后内存与磁盘不一致
+    save_config(&next).map_err(|e| e.to_string())?;
+    *cfg = next;
     Ok(())
 }
 
 fn get_sunshine_client(state: &AgentState) -> Result<SunshineClient, (StatusCode, String)> {
-    let cfg = state.config.read().unwrap().clone();
+    let cfg = state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
     let tools = detect_all_tools(&cfg.paths);
-    let exe = tools
-        .sunshine
-        .path
-        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "被控端未安装 Sunshine".to_string()))?;
+    let exe = tools.sunshine.path.ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "被控端未安装 Sunshine".to_string(),
+    ))?;
     let password = load_sunshine_password()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((
             StatusCode::PRECONDITION_FAILED,
             "被控端尚未初始化 Sunshine 凭据，请在被控端设置页完成初始化".to_string(),
         ))?;
-    SunshineClient::new(PathBuf::from(exe).as_path(), cfg.host.sunshine_user, password)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    SunshineClient::new(
+        PathBuf::from(exe).as_path(),
+        cfg.host.sunshine_user,
+        password,
+    )
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 #[derive(Deserialize)]
@@ -518,13 +634,27 @@ struct PinPayload {
 
 async fn sunshine_pin_handler(
     State(state): State<AgentState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(body): Json<PinPayload>,
 ) -> Response {
-    let client = match get_sunshine_client(&state) {
-        Ok(c) => c,
-        Err((code, msg)) => return (code, Json(serde_json::json!({ "error": msg }))).into_response(),
+    let st = state.clone();
+    let client = match tokio::task::spawn_blocking(move || get_sunshine_client(&st)).await {
+        Ok(Ok(c)) => c,
+        Ok(Err((code, msg))) => {
+            return (code, Json(serde_json::json!({ "error": msg }))).into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("线程异常: {e}") })),
+            )
+                .into_response()
+        }
     };
-    match client.submit_pin(&body.pin, &body.name).await {
+    match client
+        .submit_pin(&body.pin, &body.name, Some(addr.ip()))
+        .await
+    {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
@@ -535,9 +665,19 @@ async fn sunshine_pin_handler(
 }
 
 async fn sunshine_apps_handler(State(state): State<AgentState>) -> Response {
-    let client = match get_sunshine_client(&state) {
-        Ok(c) => c,
-        Err((code, msg)) => return (code, Json(serde_json::json!({ "error": msg }))).into_response(),
+    let st = state.clone();
+    let client = match tokio::task::spawn_blocking(move || get_sunshine_client(&st)).await {
+        Ok(Ok(c)) => c,
+        Ok(Err((code, msg))) => {
+            return (code, Json(serde_json::json!({ "error": msg }))).into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("线程异常: {e}") })),
+            )
+                .into_response()
+        }
     };
     match client.get_apps().await {
         Ok(apps) => Json(serde_json::json!({ "apps": apps })).into_response(),
@@ -550,7 +690,10 @@ async fn sunshine_apps_handler(State(state): State<AgentState>) -> Response {
 }
 
 async fn displays_handler() -> Json<Vec<DisplayInfo>> {
-    Json(enumerate_displays())
+    let list = tokio::task::spawn_blocking(enumerate_displays)
+        .await
+        .unwrap_or_default();
+    Json(list)
 }
 
 #[derive(Deserialize)]
@@ -558,7 +701,8 @@ struct SelectDisplayBody {
     output_name: String,
 }
 
-/// 严格校验 `output_name`：禁止换行/控制字符，且非空时必须命中本机 `enumerate_displays()` 已知显示器列表
+/// 严格校验 `output_name`：禁止换行/控制字符，且非空时必须命中本机 `enumerate_displays()` 已知显示器列表。
+/// 针对便携版 Sunshine 自动以用户态重启，避免无服务时误触 UAC 阻塞。
 async fn select_display_handler(
     State(state): State<AgentState>,
     Json(body): Json<SelectDisplayBody>,
@@ -571,56 +715,72 @@ async fn select_display_handler(
             .into_response();
     }
 
-    if !body.output_name.is_empty() {
-        let known_displays = enumerate_displays();
-        if !known_displays
-            .iter()
-            .any(|d| d.device_name == body.output_name)
-        {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": format!("未知的显示器标识: {}", body.output_name)
-                })),
-            )
-                .into_response();
-        }
-    }
+    let output_name = body.output_name.clone();
+    let cfg_paths = state
+        .config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .paths
+        .clone();
+    let managed_runner = state.managed_sunshine.clone();
 
-    let cfg = state.config.read().unwrap().clone();
-    let tools = detect_all_tools(&cfg.paths);
-    let Some(exe) = tools.sunshine.path else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "error": "未安装 Sunshine" })),
-        )
-            .into_response();
-    };
-    let conf_path = sunshine_config_dir(PathBuf::from(&exe).as_path()).join("sunshine.conf");
-    let mut updates = BTreeMap::new();
-    updates.insert("output_name".to_string(), body.output_name.clone());
-
-    match run_or_elevate(&ElevatedTask::WriteSunshineConf {
-        conf_path: conf_path.to_string_lossy().to_string(),
-        updates,
-        restart_service: true,
-    }) {
-        Ok(()) => {
-            if let Ok(mut w) = state.config.write() {
-                w.host.output_name = body.output_name;
-                if let Err(e) = save_config(&w) {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({ "error": format!("保存本地配置失败: {e}") })),
-                    )
-                        .into_response();
-                }
+    let res = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
+        if !output_name.is_empty() {
+            let known_displays = enumerate_displays();
+            if !known_displays.iter().any(|d| d.device_name == output_name) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("未知的显示器标识: {output_name}"),
+                ));
             }
+        }
+
+        let tools = detect_all_tools(&cfg_paths);
+        let Some(exe) = tools.sunshine.path else {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "未安装 Sunshine".to_string()));
+        };
+        let exe_path = PathBuf::from(&exe);
+        let conf_path = sunshine_config_dir(&exe_path).join("sunshine.conf");
+        let mut updates = BTreeMap::new();
+        updates.insert("output_name".to_string(), output_name);
+
+        let has_service = query_sunshine_service().installed;
+        run_or_elevate(&ElevatedTask::WriteSunshineConf {
+            conf_path: conf_path.to_string_lossy().to_string(),
+            updates,
+            restart_service: has_service,
+        })
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        if !has_service {
+            managed_runner.stop();
+            managed_runner
+                .start(&exe_path)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+        Ok(())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => {
+            let mut w = state.config.write().unwrap_or_else(|e| e.into_inner());
+            let mut next = w.clone();
+            next.host.output_name = body.output_name;
+            if let Err(e) = save_config(&next) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("保存本地配置失败: {e}") })),
+                )
+                    .into_response();
+            }
+            *w = next;
             Json(serde_json::json!({ "ok": true })).into_response()
         }
+        Ok(Err((code, msg))) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
+            Json(serde_json::json!({ "error": format!("切换显示器线程异常: {e}") })),
         )
             .into_response(),
     }
@@ -640,11 +800,16 @@ async fn power_handler(AxumPath(action): AxumPath<String>) -> Response {
                 .into_response();
         }
     };
-    match execute_power_action(parsed) {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => (
+    match tokio::task::spawn_blocking(move || execute_power_action(parsed)).await {
+        Ok(Ok(())) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("执行电源操作异常: {e}") })),
         )
             .into_response(),
     }
@@ -656,14 +821,6 @@ async fn file_upload_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Ok(_permit) = state.upload_semaphore.clone().try_acquire_owned() else {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({ "error": "并发上传数已达上限，请稍后重试" })),
-        )
-            .into_response();
-    };
-
     let require_hdr = |name: &str| -> Result<String, Response> {
         headers
             .get(name)
@@ -739,15 +896,22 @@ async fn file_upload_handler(
     };
 
     let download_dir = {
-        let cfg = state.config.read().unwrap();
+        let cfg = state.config.read().unwrap_or_else(|e| e.into_inner());
         expand_env_path(&cfg.host.download_dir)
     };
 
-    match handle_chunk_upload(&meta, &body, &download_dir) {
-        Ok(res) => Json(res).into_response(),
-        Err(e) => (
+    match tokio::task::spawn_blocking(move || handle_chunk_upload(&meta, &body, &download_dir))
+        .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("写入分片线程异常: {e}") })),
         )
             .into_response(),
     }
@@ -794,6 +958,32 @@ fn parse_byte_range(range_hdr: &str, file_size: u64) -> Result<(u64, u64), ()> {
     }
 }
 
+fn format_content_disposition(raw_name: &str) -> String {
+    let ascii_fallback: String = raw_name
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_ascii = if ascii_fallback.trim().is_empty() {
+        "file.bin".to_string()
+    } else {
+        ascii_fallback.trim().to_string()
+    };
+    let clean_utf8: String = raw_name.chars().filter(|c| !c.is_control()).collect();
+    let encoded_utf8 = crate::client::agent_client::url_encode_simple(if clean_utf8.is_empty() {
+        "file.bin"
+    } else {
+        &clean_utf8
+    });
+    format!("attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{encoded_utf8}")
+}
+
 /// 流式下载接口：支持并发信号量限流、16 GiB 上限、HTTP Range 分段读取，恒定 64 KiB 内存占用
 async fn file_download_handler(
     State(state): State<AgentState>,
@@ -809,7 +999,7 @@ async fn file_download_handler(
     };
 
     let roots: Vec<PathBuf> = {
-        let cfg = state.config.read().unwrap();
+        let cfg = state.config.read().unwrap_or_else(|e| e.into_inner());
         let mut r: Vec<PathBuf> = cfg
             .host
             .allowed_download_roots
@@ -820,23 +1010,34 @@ async fn file_download_handler(
         r
     };
 
-    let safe_path = match resolve_safe_download_path(&q.path, &roots) {
-        Ok(p) => p,
-        Err(e) => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
+    let req_path = q.path.clone();
+    let safe_path =
+        match tokio::task::spawn_blocking(move || resolve_safe_download_path(&req_path, &roots))
+            .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "校验下载路径异常" })),
+                )
+                    .into_response();
+            }
+        };
 
     let mut file = match tokio::fs::File::open(&safe_path).await {
         Ok(f) => f,
-        Err(e) => {
+        Err(_) => {
             return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": format!("打开文件失败: {e}") })),
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "拒绝下载：目标文件不可访问或不在白名单目录内" })),
             )
                 .into_response();
         }
@@ -889,7 +1090,7 @@ async fn file_download_handler(
                     .status(StatusCode::RANGE_NOT_SATISFIABLE)
                     .header(header::CONTENT_RANGE, format!("bytes */{file_size}"))
                     .body(Body::empty())
-                    .unwrap();
+                    .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
             }
         }
     } else {
@@ -897,11 +1098,11 @@ async fn file_download_handler(
     };
     let _ = start;
 
-    let filename = safe_path
+    let raw_name = safe_path
         .file_name()
         .and_then(|f| f.to_str())
-        .unwrap_or("file.bin")
-        .replace('"', "_");
+        .unwrap_or("file.bin");
+    let content_disp = format_content_disposition(raw_name);
 
     // 按 64 KiB 流式读取，并把 Semaphore permit 绑定到流生命周期，流结束自动释放并发名额
     let body_stream = stream::try_unfold(
@@ -910,7 +1111,7 @@ async fn file_download_handler(
             if rem == 0 {
                 return Ok::<Option<(Bytes, _)>, std::io::Error>(None);
             }
-            let to_read = (rem as usize).min(DOWNLOAD_STREAM_BUF_BYTES);
+            let to_read = rem.min(DOWNLOAD_STREAM_BUF_BYTES as u64) as usize;
             let mut buf = vec![0u8; to_read];
             let n = f.read(&mut buf).await?;
             if n == 0 {
@@ -925,10 +1126,7 @@ async fn file_download_handler(
         .status(status)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, remaining.to_string())
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{filename}\""),
-        );
+        .header(header::CONTENT_DISPOSITION, content_disp);
     if let Some(cr) = content_range_hdr {
         builder = builder.header(header::CONTENT_RANGE, cr);
     }
@@ -945,43 +1143,91 @@ struct WolPayload {
 }
 
 async fn wol_handler(Json(body): Json<WolPayload>) -> Response {
-    match send_wol_packet(&body.mac, body.broadcast.as_deref()) {
-        Ok(()) => Json(serde_json::json!({ "ok": true, "mac": body.mac })).into_response(),
-        Err(e) => (
+    let mac = body.mac.clone();
+    let broadcast = body.broadcast.clone();
+    match tokio::task::spawn_blocking(move || send_wol_packet(&mac, broadcast.as_deref())).await {
+        Ok(Ok(())) => Json(serde_json::json!({ "ok": true, "mac": body.mac })).into_response(),
+        Ok(Err(e)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("WOL 线程异常: {e}") })),
         )
             .into_response(),
     }
 }
 
 async fn host_diagnostics_handler(State(state): State<AgentState>) -> Json<serde_json::Value> {
-    let svc = query_sunshine_service();
-    let displays = enumerate_displays();
-    let cfg = state.config.read().unwrap().clone();
-    let mut sys = sysinfo::System::new();
-    sys.refresh_cpu_usage();
-    sys.refresh_memory();
+    let cfg = state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let managed_running = state.managed_sunshine.is_running();
+
+    let (svc, displays, cpu_pct, mem_used, mem_total) = tokio::task::spawn_blocking(move || {
+        let mut svc = query_sunshine_service();
+        if !svc.running && managed_running {
+            svc.running = true;
+            svc.state_text = "便携版用户态运行中".to_string();
+        }
+        let displays = enumerate_displays();
+        let mut sys = sysinfo::System::new();
+        sys.refresh_cpu_usage();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        (
+            svc,
+            displays,
+            sys.global_cpu_usage(),
+            sys.used_memory() / (1024 * 1024),
+            sys.total_memory() / (1024 * 1024),
+        )
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            crate::sunshine::installer::SunshineServiceStatus {
+                installed: false,
+                running: managed_running,
+                state_text: "未知".to_string(),
+            },
+            Vec::new(),
+            0.0,
+            0,
+            0,
+        )
+    });
 
     Json(serde_json::json!({
         "sunshine_service": svc,
         "adapter_name": cfg.host.adapter_name,
         "output_name": cfg.host.output_name,
         "displays": displays,
-        "cpu_usage_pct": sys.global_cpu_usage(),
-        "memory_used_mb": sys.used_memory() / (1024 * 1024),
-        "memory_total_mb": sys.total_memory() / (1024 * 1024),
+        "cpu_usage_pct": cpu_pct,
+        "memory_used_mb": mem_used,
+        "memory_total_mb": mem_total,
     }))
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AgentState>) -> Response {
+    let Ok(permit) = state.ws_semaphore.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "WebSocket 并发连接数已达上限" })),
+        )
+            .into_response();
+    };
     let tx = state.ws_tx.clone();
     let clipboard = state.clipboard.clone();
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
+            let _ws_permit = permit;
+            let _host_clip_guard = clipboard.enter_host_peer();
+            let clip_for_cb = clipboard.clone();
             handle_agent_ws(socket, tx, move |format, data, hash, seq| {
-                clipboard.apply_remote_update(&format, &data, &hash, seq);
+                clip_for_cb.apply_remote_update(&format, &data, &hash, seq);
             })
             .await;
         })

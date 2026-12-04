@@ -92,6 +92,8 @@ pub struct RuntimeComponentStatus {
     pub managed_installed: bool,
     pub managed_version: Option<String>,
     pub managed_exe_path: Option<String>,
+    pub bundled_installed: bool,
+    pub bundled_version: Option<String>,
     pub latest_version: Option<String>,
     pub latest_size_bytes: Option<u64>,
     pub update_available: bool,
@@ -153,6 +155,25 @@ pub fn bundled_component_dir(component: RuntimeComponent) -> Option<PathBuf> {
     if sub.is_dir() { Some(sub) } else { None }
 }
 
+/// 剥离 Windows `fs::canonicalize()` 产生的 `\\?\C:\...` verbatim 前缀（标准路径 < 260 字符时），
+/// 防止 msiexec Error 1619、Rust Path::starts_with 前缀不匹配以及 UI 显示丑陋路径。
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if !rest.starts_with("UNC\\") && rest.len() < 260 {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+fn strip_utf8_bom(raw: &str) -> &str {
+    raw.trim_start_matches('\u{feff}')
+}
+
 pub fn find_bundled_executable_in(bundle_root: &Path, component: RuntimeComponent) -> Option<PathBuf> {
     let dir = match component {
         RuntimeComponent::Moonlight => bundle_root.join("moonlight"),
@@ -163,7 +184,7 @@ pub fn find_bundled_executable_in(bundle_root: &Path, component: RuntimeComponen
         return None;
     }
     if let Ok(raw) = fs::read_to_string(dir.join("managed.json")) {
-        if let Ok(receipt) = serde_json::from_str::<ManagedReceipt>(&raw) {
+        if let Ok(receipt) = serde_json::from_str::<ManagedReceipt>(strip_utf8_bom(&raw)) {
             if let Some(confined) = resolve_confined_executable(&dir, &receipt.executable_rel) {
                 return Some(confined);
             }
@@ -182,17 +203,33 @@ pub fn find_bundled_executable(component: RuntimeComponent) -> Option<PathBuf> {
 }
 
 pub fn read_bundled_receipt(component: RuntimeComponent) -> Option<ManagedReceipt> {
+    if matches!(component, RuntimeComponent::Tailscale) {
+        let root = bundled_runtime_dir()?;
+        let (msi_path, version, sha256) = find_verified_bundled_tailscale_msi(&root)?;
+        return Some(ManagedReceipt {
+            component: "tailscale".to_string(),
+            version,
+            asset_name: msi_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("tailscale-setup-amd64.msi")
+                .to_string(),
+            sha256,
+            executable_rel: String::new(),
+            installed_at: String::new(),
+        });
+    }
     let dir = bundled_component_dir(component)?;
     let raw = fs::read_to_string(dir.join("managed.json")).ok()?;
-    serde_json::from_str(&raw).ok()
+    serde_json::from_str(strip_utf8_bom(&raw)).ok()
 }
 
-/// 查找并校验离线内嵌的 Tailscale MSI（严格按 BUNDLE_MANIFEST.json 中的 SHA-256 核验）
+/// 查找并校验离线内嵌的 Tailscale MSI（严格按 BUNDLE_MANIFEST.json 中的 SHA-256 核验，自动剥离 UTF-8 BOM）
 pub fn find_verified_bundled_tailscale_msi(
     bundle_root: &Path,
 ) -> Option<(PathBuf, String, String)> {
     let manifest_raw = fs::read_to_string(bundle_root.join("BUNDLE_MANIFEST.json")).ok()?;
-    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(strip_utf8_bom(&manifest_raw)).ok()?;
     let rel = manifest.pointer("/tailscale/bundled_rel")?.as_str()?;
     let expected_sha = manifest.pointer("/tailscale/sha256")?.as_str()?;
     let version = manifest
@@ -231,14 +268,15 @@ pub fn find_verified_bundled_tailscale_msi(
     Some((msi_path, version, actual_sha))
 }
 
-pub fn read_managed_receipt(component: RuntimeComponent) -> Option<ManagedReceipt> {
+/// 仅读取 `%LOCALAPPDATA%\RhineLink\runtime` 托管目录中的回执，不与内嵌离线包混淆
+pub fn read_managed_receipt_only(component: RuntimeComponent) -> Option<ManagedReceipt> {
     let p = managed_component_dir(component).join("managed.json");
-    if let Ok(raw) = fs::read_to_string(p) {
-        if let Ok(r) = serde_json::from_str(&raw) {
-            return Some(r);
-        }
-    }
-    read_bundled_receipt(component)
+    let raw = fs::read_to_string(p).ok()?;
+    serde_json::from_str(strip_utf8_bom(&raw)).ok()
+}
+
+pub fn read_managed_receipt(component: RuntimeComponent) -> Option<ManagedReceipt> {
+    read_managed_receipt_only(component).or_else(|| read_bundled_receipt(component))
 }
 
 /// 校验回执中的 `executable_rel` 严格位于托管目录之内（拒绝绝对路径、`..` 与越界符号链接）
@@ -258,7 +296,7 @@ pub fn resolve_confined_executable(root_dir: &Path, executable_rel: &str) -> Opt
     if !canon_candidate.is_file() || !canon_candidate.starts_with(&canon_root) {
         return None;
     }
-    Some(canon_candidate)
+    Some(strip_verbatim_prefix(canon_candidate))
 }
 
 pub fn find_managed_executable(component: RuntimeComponent) -> Option<PathBuf> {
@@ -266,7 +304,7 @@ pub fn find_managed_executable(component: RuntimeComponent) -> Option<PathBuf> {
     if !dir.is_dir() {
         return None;
     }
-    if let Some(receipt) = read_managed_receipt(component) {
+    if let Some(receipt) = read_managed_receipt_only(component) {
         if let Some(confined) = resolve_confined_executable(&dir, &receipt.executable_rel) {
             return Some(confined);
         }
@@ -631,7 +669,7 @@ pub async fn resolve_latest_release(
     Ok(spec)
 }
 
-/// 列出本地托管状态，并可选向官方源检查最新版本
+/// 列出本地托管与内置离线状态，并可选向官方源检查最新版本
 pub async fn list_runtime_statuses(check_remote: bool) -> Vec<RuntimeComponentStatus> {
     let components = [
         RuntimeComponent::Moonlight,
@@ -641,10 +679,25 @@ pub async fn list_runtime_statuses(check_remote: bool) -> Vec<RuntimeComponentSt
     let mut out = Vec::with_capacity(components.len());
 
     for comp in components {
-        let receipt = read_managed_receipt(comp);
-        let exe = find_managed_executable(comp).or_else(|| find_bundled_executable(comp));
-        let managed_installed = exe.is_some();
-        let managed_version = receipt.as_ref().map(|r| r.version.clone());
+        let managed_exe = find_managed_executable(comp);
+        let managed_receipt = if managed_exe.is_some() {
+            read_managed_receipt_only(comp)
+        } else {
+            None
+        };
+        let bundled_exe = find_bundled_executable(comp);
+        let bundled_receipt = read_bundled_receipt(comp);
+        let bundled_installed = if matches!(comp, RuntimeComponent::Tailscale) {
+            bundled_receipt.is_some()
+        } else {
+            bundled_exe.is_some()
+        };
+        let bundled_version = bundled_receipt.as_ref().map(|r| r.version.clone());
+
+        let managed_installed = managed_exe.is_some();
+        let managed_version = managed_receipt.as_ref().map(|r| r.version.clone());
+        let active_version = managed_version.as_ref().or(bundled_version.as_ref());
+        let display_exe = managed_exe.or(bundled_exe);
 
         let remote = if check_remote {
             resolve_latest_release(comp, false).await.ok()
@@ -653,7 +706,7 @@ pub async fn list_runtime_statuses(check_remote: bool) -> Vec<RuntimeComponentSt
         };
 
         let latest_version = remote.as_ref().map(|r| r.version.clone());
-        let update_available = match (&managed_version, &latest_version) {
+        let update_available = match (active_version, &latest_version) {
             (Some(cur), Some(lat)) => cur != lat,
             _ => false,
         };
@@ -663,7 +716,9 @@ pub async fn list_runtime_statuses(check_remote: bool) -> Vec<RuntimeComponentSt
             display_name: comp.display_name().to_string(),
             managed_installed,
             managed_version,
-            managed_exe_path: exe.map(|p| p.to_string_lossy().to_string()),
+            managed_exe_path: display_exe.map(|p| p.to_string_lossy().to_string()),
+            bundled_installed,
+            bundled_version,
             latest_version,
             latest_size_bytes: remote.and_then(|r| r.size_bytes),
             update_available,
@@ -935,14 +990,29 @@ pub fn atomic_swap_runtime_dir(
         fs::create_dir_all(parent)?;
     }
 
-    // 保留现有配置：直接拷贝到新 stage 中，原目录完好无损
-    let existing_cfg = target_dir.join("config");
-    if existing_cfg.is_dir() {
-        let stage_cfg = stage_dir.join("config");
-        if stage_cfg.exists() {
-            let _ = fs::remove_dir_all(&stage_cfg);
+    // 保留现有配置与便携数据目录（兼容 Sunshine `config/` 与 Moonlight `Moonlight Game Streaming Project/`），
+    // 若首次从离线内置版升级到在线托管版，也会平滑迁移内嵌目录中的既有配置与配对证书。
+    for subdir in ["config", "Moonlight Game Streaming Project"] {
+        let src_existing = target_dir.join(subdir);
+        let fallback_bundled = match comp_key {
+            "sunshine" => bundled_component_dir(RuntimeComponent::Sunshine).map(|d| d.join(subdir)),
+            "moonlight" => {
+                bundled_component_dir(RuntimeComponent::Moonlight).map(|d| d.join(subdir))
+            }
+            _ => None,
+        };
+        let preserve_src = if src_existing.is_dir() {
+            Some(src_existing)
+        } else {
+            fallback_bundled.filter(|p| p.is_dir())
+        };
+        if let Some(src) = preserve_src {
+            let dst = stage_dir.join(subdir);
+            if dst.exists() {
+                let _ = fs::remove_dir_all(&dst);
+            }
+            copy_dir_recursive(&src, &dst)?;
         }
-        copy_dir_recursive(&existing_cfg, &stage_cfg)?;
     }
 
     let backup_dir = runtime_root.join(format!(
@@ -1013,9 +1083,11 @@ pub async fn install_managed_component(
                             .to_string(),
                     },
                 );
-                let msi_arg = bundled_msi.to_string_lossy().to_string();
+                let msi_arg = strip_verbatim_prefix(bundled_msi)
+                    .to_string_lossy()
+                    .to_string();
                 let status = tokio::task::spawn_blocking(move || {
-                    Command::new("msiexec")
+                    Command::new(crate::secrets::system32_exe("msiexec.exe"))
                         .args(["/i", &msi_arg, "/qb", "/norestart"])
                         .status()
                 })
@@ -1256,7 +1328,12 @@ pub async fn install_managed_component(
                 )));
             }
 
-            let msi_path = downloads_dir.join(&spec.asset_name);
+            // 忽略远程 asset_name 中的任意路径字符，固定在 downloads_dir 内生成安全临时 .msi 文件名
+            let msi_path = downloads_dir.join(format!(
+                "{}-{}.msi",
+                comp_key,
+                uuid::Uuid::new_v4().simple()
+            ));
             if msi_path.exists() {
                 let _ = fs::remove_file(&msi_path);
             }
@@ -1275,9 +1352,11 @@ pub async fn install_managed_component(
                 },
             );
 
-            let msi_arg = msi_path.to_string_lossy().to_string();
+            let msi_arg = strip_verbatim_prefix(msi_path.clone())
+                .to_string_lossy()
+                .to_string();
             let status = tokio::task::spawn_blocking(move || {
-                Command::new("msiexec")
+                Command::new(crate::secrets::system32_exe("msiexec.exe"))
                     .args(["/i", &msi_arg, "/qb", "/norestart"])
                     .status()
             })

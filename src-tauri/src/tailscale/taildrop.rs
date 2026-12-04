@@ -1,8 +1,38 @@
 use crate::error::{AppError, AppResult};
+use std::net::IpAddr;
 use std::path::Path;
+use std::time::Duration;
 use tokio::process::Command;
 
-/// Taildrop 兜底发送文件：`tailscale file cp <file> <host>:`
+fn sanitize_taildrop_target(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim().trim_end_matches(':');
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(AppError::Transfer(format!(
+            "非法的 Taildrop 目标设备标识: {raw:?}"
+        )));
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(match ip {
+            IpAddr::V4(v4) => format!("{v4}:"),
+            IpAddr::V6(v6) => format!("[{v6}]:"),
+        });
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+    {
+        return Err(AppError::Transfer(format!(
+            "Taildrop 主机名包含非法字符: {trimmed}"
+        )));
+    }
+    Ok(format!("{trimmed}:"))
+}
+
+/// Taildrop 兜底发送文件：`tailscale file cp -- <file> <host>:`
 pub async fn send_file_via_taildrop(
     tailscale_exe: &Path,
     file_path: &Path,
@@ -14,22 +44,19 @@ pub async fn send_file_via_taildrop(
             file_path.display()
         )));
     }
-    let target = if target_host_or_ip.ends_with(':') {
-        target_host_or_ip.to_string()
-    } else {
-        format!("{target_host_or_ip}:")
-    };
+    let target = sanitize_taildrop_target(target_host_or_ip)?;
 
     let mut cmd = Command::new(tailscale_exe);
-    cmd.args(["file", "cp"])
+    cmd.args(["file", "cp", "--"])
         .arg(file_path)
-        .arg(&target);
+        .arg(&target)
+        .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
-    let output = cmd
-        .output()
+    let output = tokio::time::timeout(Duration::from_secs(300), cmd.output())
         .await
+        .map_err(|_| AppError::Transfer("Taildrop 发送超时（>5 分钟）".to_string()))?
         .map_err(|e| AppError::Transfer(format!("调用 Taildrop 失败: {e}")))?;
 
     if !output.status.success() {
@@ -46,13 +73,15 @@ pub async fn send_file_via_taildrop(
 pub async fn pull_taildrop_files(tailscale_exe: &Path, target_dir: &Path) -> AppResult<String> {
     std::fs::create_dir_all(target_dir)?;
     let mut cmd = Command::new(tailscale_exe);
-    cmd.args(["file", "get", "--conflict=rename"]).arg(target_dir);
+    cmd.args(["file", "get", "--conflict=rename", "--"])
+        .arg(target_dir)
+        .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
-    let output = cmd
-        .output()
+    let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
         .await
+        .map_err(|_| AppError::Transfer("收取 Taildrop 文件超时".to_string()))?
         .map_err(|e| AppError::Transfer(format!("调用 tailscale file get 失败: {e}")))?;
 
     if !output.status.success() {

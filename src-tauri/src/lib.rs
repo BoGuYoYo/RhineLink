@@ -22,28 +22,45 @@ pub mod wol;
 
 use crate::agent::auth::{DeviceIdentity, NonceReplayGuard};
 use crate::agent::routes::AgentState;
-use crate::agent::server::AgentServerController;
+use crate::agent::server::{AgentLifecycle, AgentServerController};
 use crate::agent::ws::WsMessage;
 use crate::client::agent_client::AgentClient;
 use crate::clipboard::ClipboardSyncHandle;
 use crate::commands::AppRuntimeState;
-use crate::config::load_or_create_config;
+use crate::config::{config_path, load_or_create_config, AppConfig};
 use crate::display::restore_display_backup;
 use crate::logging::init_logging;
 use crate::moonlight::session::SessionManager;
 use crate::paths::detect_all_tools;
-use crate::tailscale::status::fetch_status;
+use crate::power::set_keep_awake;
 use crate::tailscale::probe_agent;
+use crate::tailscale::status::fetch_status;
 use crate::tray::{setup_tray, show_main_window};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, RunEvent};
 use tokio::sync::broadcast;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let cfg = load_or_create_config().unwrap_or_default();
+    let cfg = match load_or_create_config() {
+        Ok(c) => c,
+        Err(e) => {
+            // 若主配置和备份均损坏，先隔离损坏文件避免直接覆盖，再使用默认配置启动
+            let p = config_path();
+            if p.is_file() {
+                let quarantine = p.with_file_name(format!(
+                    "config.toml.corrupt.{}",
+                    chrono::Utc::now().timestamp()
+                ));
+                let _ = std::fs::rename(&p, &quarantine);
+            }
+            eprintln!("加载 config.toml 失败（已隔离并回退默认配置）: {e}");
+            AppConfig::default()
+        }
+    };
     let _log_guard = init_logging(&cfg.log_level);
 
     // 崩溃恢复：若上次串流意外退出遗留了 display_backup.json，启动时自动还原显示器模式
@@ -51,7 +68,13 @@ pub fn run() {
         tracing::info!("检测到上次异常退出的显示模式备份，已自动恢复原分辨率与刷新率");
     }
 
-    let identity = Arc::new(DeviceIdentity::load_or_create().unwrap_or_else(|_| DeviceIdentity::generate()));
+    let identity = Arc::new(match DeviceIdentity::load_or_create() {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::error!("加载或持久化 Ed25519 身份密钥失败，当前退回临时会话密钥: {e}");
+            DeviceIdentity::generate()
+        }
+    });
     let config_arc = Arc::new(RwLock::new(cfg.clone()));
     let (ws_tx, _) = broadcast::channel::<WsMessage>(64);
     let clipboard = ClipboardSyncHandle::new(Some(ws_tx.clone()));
@@ -61,7 +84,12 @@ pub fn run() {
     let managed_sunshine = Arc::new(crate::runtime::ManagedSunshineRunner::default());
     let last_tailscale = Arc::new(RwLock::new(None));
 
-    tauri::Builder::default()
+    let exit_session = session.clone();
+    let exit_sunshine = managed_sunshine.clone();
+    let exit_agent = agent_server.clone();
+    let exit_clipboard = clipboard.clone();
+
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
@@ -87,8 +115,12 @@ pub fn run() {
                 upload_semaphore: Arc::new(tokio::sync::Semaphore::new(
                     crate::agent::routes::MAX_CONCURRENT_UPLOADS,
                 )),
+                ws_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                    crate::agent::routes::MAX_CONCURRENT_WS,
+                )),
                 ws_tx: ws_tx.clone(),
                 clipboard: clipboard.clone(),
+                managed_sunshine: managed_sunshine.clone(),
                 app_handle: Some(app.handle().clone()),
             };
 
@@ -106,7 +138,11 @@ pub fn run() {
             app.manage(runtime);
 
             // 若开启了 Host 模式，后台自动启动控制通道 Agent (:47100)
-            let start_host = config_arc.read().unwrap().host.enabled;
+            let start_host = config_arc
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .host
+                .enabled;
             if start_host {
                 let srv = agent_server.clone();
                 let st = agent_state.clone();
@@ -117,13 +153,17 @@ pub fn run() {
                 });
             }
 
-            // 后台定期清理过期的上传暂存目录（1 小时 TTL，每 10 分钟扫描一次）
+            // 后台定期清理过期的上传暂存目录（1 小时 TTL，每 10 分钟在阻塞线程池扫描一次）
             tauri::async_runtime::spawn(async move {
                 loop {
-                    let removed = crate::transfer::cleanup_expired_staging(
-                        &crate::config::upload_staging_dir(),
-                        chrono::Utc::now().timestamp(),
-                    );
+                    let removed = tokio::task::spawn_blocking(|| {
+                        crate::transfer::cleanup_expired_staging(
+                            &crate::config::upload_staging_dir(),
+                            chrono::Utc::now().timestamp(),
+                        )
+                    })
+                    .await
+                    .unwrap_or(0);
                     if removed > 0 {
                         tracing::info!("已自动清理 {removed} 个超时未完成的上传 staging 目录");
                     }
@@ -131,31 +171,97 @@ pub fn run() {
                 }
             });
 
-            // 后台设备轮询任务：每 5 秒刷新 Tailscale 状态，每 30 秒探测各在线 Peer 的 Host Agent
+            // 后台设备轮询任务：每 5 秒刷新 Tailscale 状态，每 30 秒探测各在线 Peer 的 Host Agent，
+            // 若启动时 Tailscale 尚未就绪导致 Agent 回退 127.0.0.1，一旦本机 Tailscale IP 就绪即自动重绑。
             let poll_handle = app.handle().clone();
             let poll_cfg = config_arc.clone();
             let poll_id = identity.clone();
             let poll_cache = last_tailscale.clone();
+            let poll_srv = agent_server.clone();
+            let poll_agent_state = agent_state.clone();
             tauri::async_runtime::spawn(async move {
                 let mut tick_count: u64 = 0;
                 let mut cached_agents: HashMap<String, crate::tailscale::AgentHelloInfo> =
                     HashMap::new();
                 loop {
-                    let (ts_path, agent_port) = {
-                        let c = poll_cfg.read().unwrap();
-                        (detect_all_tools(&c.paths).tailscale.path, c.host.agent_port)
+                    let (paths, agent_port, host_enabled) = {
+                        let c = poll_cfg.read().unwrap_or_else(|e| e.into_inner());
+                        (c.paths.clone(), c.host.agent_port, c.host.enabled)
                     };
+                    let ts_path =
+                        tokio::task::spawn_blocking(move || detect_all_tools(&paths).tailscale.path)
+                            .await
+                            .ok()
+                            .flatten();
+
                     if let Some(ts_exe) = ts_path {
                         if let Ok(mut snap) = fetch_status(PathBuf::from(ts_exe).as_path()).await {
+                            // 若 Host 模式已开启但 Agent 当前仅绑定在 127.0.0.1，且本机 Tailscale 已上线，自动重绑到 100.x IP
+                            if host_enabled && snap.logged_in {
+                                if let Some(self_ip) = snap
+                                    .self_node
+                                    .as_ref()
+                                    .and_then(|n| n.ip4.parse::<IpAddr>().ok())
+                                {
+                                    if matches!(
+                                        poll_srv.lifecycle(),
+                                        AgentLifecycle::Running(a) if a.ip().is_loopback()
+                                    ) {
+                                        let target_addr =
+                                            std::net::SocketAddr::new(self_ip, agent_port);
+                                        if let Err(e) = poll_srv
+                                            .start_on_addr(target_addr, poll_agent_state.clone())
+                                            .await
+                                        {
+                                            tracing::warn!("Tailscale 就绪后重绑 Agent 失败: {e}");
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 同步手动刷新可能已经更新的最新互信状态，避免旧缓存覆盖刚生效的互信
+                            if let Some(prev_snap) =
+                                poll_cache.read().unwrap_or_else(|e| e.into_inner()).as_ref()
+                            {
+                                for p in &prev_snap.peers {
+                                    if let Some(info) = &p.rhinelink {
+                                        if info.trusted {
+                                            cached_agents
+                                                .entry(p.ip4.clone())
+                                                .and_modify(|e| {
+                                                    if !e.trusted {
+                                                        *e = info.clone();
+                                                    }
+                                                })
+                                                .or_insert_with(|| info.clone());
+                                        }
+                                    }
+                                }
+                            }
+
+                            let online_ips: HashSet<&str> = snap
+                                .peers
+                                .iter()
+                                .filter(|p| p.online)
+                                .map(|p| p.ip4.as_str())
+                                .collect();
+                            cached_agents.retain(|ip, _| online_ips.contains(ip.as_str()));
+
                             let should_probe = tick_count % 6 == 0; // 每 30 秒并发探测一次 Agent
                             if should_probe {
+                                let sem = Arc::new(tokio::sync::Semaphore::new(12));
                                 let mut tasks = Vec::new();
                                 for peer in &snap.peers {
                                     if peer.online {
                                         let ip = peer.ip4.clone();
                                         let id = poll_id.clone();
+                                        let sem_c = sem.clone();
                                         tasks.push(tokio::spawn(async move {
-                                            (ip.clone(), probe_agent(&ip, agent_port, Some(&id)).await)
+                                            let _permit = sem_c.acquire_owned().await.ok();
+                                            (
+                                                ip.clone(),
+                                                probe_agent(&ip, agent_port, Some(&id)).await,
+                                            )
                                         }));
                                     }
                                 }
@@ -170,11 +276,14 @@ pub fn run() {
                                 }
                             }
                             for peer in &mut snap.peers {
-                                if let Some(info) = cached_agents.get(&peer.ip4) {
-                                    peer.rhinelink = Some(info.clone());
+                                if peer.online {
+                                    if let Some(info) = cached_agents.get(&peer.ip4) {
+                                        peer.rhinelink = Some(info.clone());
+                                    }
                                 }
                             }
-                            *poll_cache.write().unwrap() = Some(snap.clone());
+                            *poll_cache.write().unwrap_or_else(|e| e.into_inner()) =
+                                Some(snap.clone());
                             let _ = poll_handle.emit("devices://updated", &snap);
                         }
                     }
@@ -234,6 +343,21 @@ pub fn run() {
             commands::apply_diagnostic_fix,
             commands::export_diagnostics_bundle_cmd,
         ])
-        .run(tauri::generate_context!())
-        .expect("启动 RhineLink 失败");
+        .build(tauri::generate_context!())
+        .expect("构建 RhineLink 应用失败");
+
+    app.run(move |_app_handle, event| {
+        if let RunEvent::Exit = event {
+            exit_clipboard.shutdown();
+            exit_sunshine.stop();
+            let _ = set_keep_awake(false);
+            let sess = exit_session.clone();
+            let srv = exit_agent.clone();
+            let cb = exit_clipboard.clone();
+            tauri::async_runtime::block_on(async move {
+                let _ = sess.stop_session(None, false, Some(&cb), None).await;
+                srv.stop().await;
+            });
+        }
+    });
 }

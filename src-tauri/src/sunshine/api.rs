@@ -220,6 +220,8 @@ impl SunshineClient {
 
         let client = Client::builder()
             .timeout(Duration::from_secs(6))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .use_preconfigured_tls(tls_cfg)
             .build()
             .map_err(|e| AppError::Sunshine(format!("初始化证书固定 HTTP 客户端失败: {e}")))?;
@@ -332,11 +334,68 @@ impl SunshineClient {
         Ok(())
     }
 
-    pub async fn submit_pin(&self, pin: &str, client_name: &str) -> AppResult<()> {
-        let payload = serde_json::json!({
-            "pin": pin,
-            "name": client_name,
-        });
+    /// 向本地 Sunshine 提交配对 PIN：
+    /// 兼容 Sunshine 2026+ 的 `GET /api/pin` -> `pairing_id` 协议，并在旧版 Sunshine 返回 404/405 时自动降级至传统 `{pin, name}` 负载。
+    pub async fn submit_pin(
+        &self,
+        pin: &str,
+        client_name: &str,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> AppResult<()> {
+        let mut pairing_id: Option<String> = None;
+
+        if let Ok(get_resp) = self
+            .client
+            .get(format!("{}/api/pin", self.base_url))
+            .basic_auth(&self.username, Some(&self.password))
+            .send()
+            .await
+        {
+            if get_resp.status().is_success() {
+                if let Ok(val) = get_resp.json::<serde_json::Value>().await {
+                    if let Some(list) = val.get("pairings").and_then(|v| v.as_array()) {
+                        let matched = client_ip.and_then(|ip| {
+                            let ip_str = ip.to_string();
+                            list.iter().find(|entry| {
+                                entry
+                                    .get("address")
+                                    .and_then(|a| a.as_str())
+                                    .map(|a| a == ip_str || a.ends_with(&ip_str))
+                                    .unwrap_or(false)
+                            })
+                        });
+                        let chosen = matched.or_else(|| {
+                            if list.len() == 1 {
+                                list.first()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(id) = chosen
+                            .and_then(|e| e.get("id"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit()))
+                        {
+                            pairing_id = Some(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let payload = if let Some(pid) = pairing_id {
+            serde_json::json!({
+                "pairing_id": pid,
+                "pin": pin,
+                "name": client_name,
+            })
+        } else {
+            serde_json::json!({
+                "pin": pin,
+                "name": client_name,
+            })
+        };
+
         let resp = self
             .client
             .post(format!("{}/api/pin", self.base_url))
@@ -345,9 +404,10 @@ impl SunshineClient {
             .send()
             .await?;
         if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
             return Err(AppError::Sunshine(format!(
-                "POST /api/pin 失败: HTTP {}",
-                resp.status()
+                "POST /api/pin 失败: HTTP {status} {text}"
             )));
         }
         let val: serde_json::Value = resp.json().await.unwrap_or_default();

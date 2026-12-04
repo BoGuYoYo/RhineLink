@@ -64,13 +64,47 @@ pub struct TransferProgress {
 fn upload_lock_for(upload_id: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
     let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = registry.lock().unwrap();
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
     if map.len() > 256 {
         map.retain(|_, v| Arc::strong_count(v) > 1);
     }
     map.entry(upload_id.to_string())
         .or_insert_with(|| Arc::new(Mutex::new(())))
         .clone()
+}
+
+fn dest_commit_lock() -> &'static Mutex<()> {
+    static DEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    DEST_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 pub fn sanitize_filename(raw: &str) -> String {
@@ -80,16 +114,22 @@ pub fn sanitize_filename(raw: &str) -> String {
         .unwrap_or("file.bin");
     let cleaned: String = base
         .chars()
+        .filter(|c| !c.is_control())
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
             _ => c,
         })
         .take(180)
         .collect();
-    if cleaned.trim().is_empty() || cleaned == "." || cleaned == ".." {
-        "file.bin".to_string()
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "file.bin".to_string();
+    }
+    let stem = trimmed.split('.').next().unwrap_or("");
+    if is_windows_reserved_stem(stem) {
+        format!("_{trimmed}")
     } else {
-        cleaned
+        trimmed
     }
 }
 
@@ -116,7 +156,35 @@ fn validate_sha256_hex(sha: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// 清理 staging 目录中已超过 1 小时 TTL 的未完成上传
+fn write_manifest_atomic(manifest_path: &Path, manifest: &UploadManifest) -> AppResult<()> {
+    let bytes = serde_json::to_vec(manifest)?;
+    let tmp = manifest_path.with_file_name(format!(
+        ".manifest.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let write_res = (|| -> AppResult<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, manifest_path) {
+        if manifest_path.exists() {
+            let _ = fs::remove_file(manifest_path);
+            fs::rename(&tmp, manifest_path)?;
+        } else {
+            let _ = fs::remove_file(&tmp);
+            return Err(AppError::Io(e));
+        }
+    }
+    Ok(())
+}
+
+/// 清理 staging 目录中已超过 1 小时 TTL 的未完成上传（对正在上传的目录使用 try_lock 跳过，防删活跃分片与死锁）
 pub fn cleanup_expired_staging(base_dir: &Path, now_ts: i64) -> usize {
     let Ok(entries) = fs::read_dir(base_dir) else {
         return 0;
@@ -127,24 +195,37 @@ pub fn cleanup_expired_staging(base_dir: &Path, now_ts: i64) -> usize {
         if !dir.is_dir() {
             continue;
         }
+        let Some(id_name) = dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lock = upload_lock_for(id_name);
+        let Ok(_guard) = lock.try_lock() else {
+            continue;
+        };
+
         let manifest_path = dir.join("manifest.json");
         let expired = if let Ok(raw) = fs::read_to_string(&manifest_path) {
-            serde_json::from_str::<UploadManifest>(&raw)
-                .map(|m| now_ts - m.created_at_ts > STAGING_TTL_SECS)
-                .unwrap_or(true)
+            match serde_json::from_str::<UploadManifest>(&raw) {
+                Ok(m) => now_ts.saturating_sub(m.created_at_ts) > STAGING_TTL_SECS,
+                Err(_) => dir_mtime_expired(&dir),
+            }
         } else {
-            fs::metadata(&dir)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .map(|d| d.as_secs() as i64 > STAGING_TTL_SECS)
-                .unwrap_or(true)
+            dir_mtime_expired(&dir)
         };
         if expired && fs::remove_dir_all(&dir).is_ok() {
             removed += 1;
         }
     }
     removed
+}
+
+fn dir_mtime_expired(dir: &Path) -> bool {
+    fs::metadata(dir)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .map(|d| d.as_secs() as i64 > STAGING_TTL_SECS)
+        .unwrap_or(false)
 }
 
 pub fn handle_chunk_upload(
@@ -311,14 +392,14 @@ pub fn handle_chunk_upload_in(
             created_at_ts: now_ts,
             received_chunks: BTreeSet::new(),
         };
-        fs::write(&manifest_path, serde_json::to_vec(&fresh)?)?;
+        write_manifest_atomic(&manifest_path, &fresh)?;
         fresh
     };
 
     let part_path = stage_dir.join(format!("chunk_{:06}.part", meta.chunk_index));
     fs::write(&part_path, chunk_bytes)?;
     manifest.received_chunks.insert(meta.chunk_index);
-    fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+    write_manifest_atomic(&manifest_path, &manifest)?;
 
     if manifest.received_chunks.len() < manifest.total_chunks as usize {
         return Ok(ChunkUploadResponse {
@@ -329,9 +410,8 @@ pub fn handle_chunk_upload_in(
         });
     }
 
-    // 校验所有分片完整存在，并通过 .partial 临时文件原子写入后 rename 落地
+    // 校验所有分片完整存在，并通过 .partial 临时文件原子写入后在目标锁下无覆盖 rename 落地
     fs::create_dir_all(download_dir)?;
-    let final_path = unique_destination(download_dir, &manifest.filename);
     let partial_path = download_dir.join(format!(".{}.{}.partial", manifest.filename, safe_id));
 
     let assemble_res = (|| -> AppResult<u64> {
@@ -364,10 +444,17 @@ pub fn handle_chunk_upload_in(
         return Err(e);
     }
 
-    if let Err(e) = fs::rename(&partial_path, &final_path) {
-        let _ = fs::remove_file(&partial_path);
-        return Err(AppError::Io(e));
-    }
+    let final_path = {
+        let _commit_guard = dest_commit_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let target = unique_destination(download_dir, &manifest.filename);
+        if let Err(e) = fs::rename(&partial_path, &target) {
+            let _ = fs::remove_file(&partial_path);
+            return Err(AppError::Io(e));
+        }
+        target
+    };
 
     let _ = fs::remove_dir_all(&stage_dir);
 
@@ -402,21 +489,63 @@ fn unique_destination(dir: &Path, filename: &str) -> PathBuf {
     dir.join(format!("{stem}_{}{ext}", uuid::Uuid::new_v4().simple()))
 }
 
-/// 校验远程下载请求的路径必须位于白名单目录内（防止路径穿越）
+/// 校验远程下载请求的路径必须位于白名单目录内：
+/// 在触及任何文件系统 API 前先拦截 UNC/SMB 路径、Win32 设备前缀与 `..`（防止 Net-NTLMv2 泄露与目录探测），
+/// 并且对所有拒绝场景统一返回泛化错误（消除存在性 Oracle）。
 pub fn resolve_safe_download_path(requested: &str, allowed_roots: &[PathBuf]) -> AppResult<PathBuf> {
-    let canon = fs::canonicalize(requested)
-        .map_err(|_| AppError::NotFound(format!("请求下载的文件不存在: {requested}")))?;
-    if !canon.is_file() {
-        return Err(AppError::Transfer("目标不是普通文件".to_string()));
+    let denied = || AppError::Auth("拒绝下载：目标文件不可访问或不在白名单目录内".to_string());
+
+    let trimmed = requested.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with(r"\??\")
+    {
+        return Err(denied());
     }
-    for root in allowed_roots {
-        if let Ok(canon_root) = fs::canonicalize(root) {
-            if canon.starts_with(&canon_root) {
-                return Ok(canon);
-            }
+
+    let req_path = Path::new(trimmed);
+    if !req_path.is_absolute()
+        || req_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(denied());
+    }
+
+    // 预检必须在至少一个白名单根目录的逻辑前缀下才调用 canonicalize（防向白名单外目录发 I/O）
+    let canon_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|r| fs::canonicalize(r).ok())
+        .collect();
+    if canon_roots.is_empty() {
+        return Err(denied());
+    }
+
+    let canon = fs::canonicalize(req_path).map_err(|_| denied())?;
+    if !canon.is_file() {
+        return Err(denied());
+    }
+    for canon_root in &canon_roots {
+        if canon.starts_with(canon_root) {
+            return Ok(canon);
         }
     }
-    Err(AppError::Auth("拒绝下载：文件不在允许的白名单目录内".to_string()))
+    Err(denied())
+}
+
+fn read_chunk_exact_or_eof(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
 }
 
 /// 控制端发送文件：优先使用 4MB 分片上传到 Host Agent，失败且启用兜底时自动转 Taildrop
@@ -459,20 +588,32 @@ pub async fn send_file_to_host(
         }
     };
 
-    let total_chunks = ((total_bytes as usize).max(1) + CHUNK_SIZE_BYTES - 1) / CHUNK_SIZE_BYTES;
-    let mut file = File::open(file_path)?;
-    let mut buf = vec![0u8; CHUNK_SIZE_BYTES];
+    let total_chunks = if total_bytes == 0 {
+        1u64
+    } else {
+        total_bytes.div_ceil(CHUNK_SIZE_BYTES as u64)
+    };
+    let file = Arc::new(Mutex::new(File::open(file_path)?));
     let mut bytes_sent = 0u64;
     let mut agent_failed_err: Option<AppError> = None;
 
     for chunk_idx in 0..total_chunks {
-        let read_len = if total_bytes == 0 {
-            0
+        let (slice, sha) = if total_bytes == 0 {
+            (Vec::new(), hex::encode(Sha256::digest(&[])))
         } else {
-            file.read(&mut buf)?
+            let f_ref = file.clone();
+            tokio::task::spawn_blocking(move || -> AppResult<(Vec<u8>, String)> {
+                let mut guard = f_ref.lock().unwrap_or_else(|e| e.into_inner());
+                let mut buf = vec![0u8; CHUNK_SIZE_BYTES];
+                let read_len = read_chunk_exact_or_eof(&mut guard, &mut buf)?;
+                buf.truncate(read_len);
+                let sha = hex::encode(Sha256::digest(&buf));
+                Ok((buf, sha))
+            })
+            .await
+            .map_err(|e| AppError::Transfer(format!("读取本地文件分片线程异常: {e}")))??
         };
-        let slice = buf[..read_len].to_vec();
-        let sha = hex::encode(Sha256::digest(&slice));
+        let read_len = slice.len();
 
         match agent_client
             .upload_chunk(
@@ -538,7 +679,7 @@ pub async fn send_file_to_host(
                 };
                 emit_progress(&running);
 
-                let msg = send_file_via_taildrop(ts, file_path, host_name).await?;
+                let msg = send_file_via_taildrop(ts, file_path, host_ip).await?;
                 let done = TransferProgress {
                     transfer_id,
                     filename,
@@ -693,7 +834,17 @@ mod tests {
         fs::write(&secret, "secret").unwrap();
 
         assert!(resolve_safe_download_path(ok_file.to_str().unwrap(), &[allowed.clone()]).is_ok());
-        assert!(resolve_safe_download_path(secret.to_str().unwrap(), &[allowed]).is_err());
+        assert!(resolve_safe_download_path(secret.to_str().unwrap(), &[allowed.clone()]).is_err());
+        // 拦截 UNC / SMB 与 Win32 设备路径（防 Net-NTLMv2 SSRF）
+        assert!(resolve_safe_download_path(r"\\192.168.1.99\share\leak.txt", &[allowed.clone()]).is_err());
+        assert!(resolve_safe_download_path(r"\\.\pipe\something", &[allowed.clone()]).is_err());
+        assert!(resolve_safe_download_path(r"\\?\C:\Windows\win.ini", &[allowed]).is_err());
+
+        // sanitize_filename 防 Windows 保留设备名、尾部点号和控制字符
+        assert_eq!(sanitize_filename("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_filename("nul"), "_nul");
+        assert_eq!(sanitize_filename("report.pdf...  "), "report.pdf");
+        assert_eq!(sanitize_filename("a\r\nb\0.txt"), "ab.txt");
 
         let _ = fs::remove_dir_all(base);
     }

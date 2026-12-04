@@ -1,3 +1,4 @@
+use crate::error::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -142,6 +143,41 @@ pub struct ProfileOverrides {
 }
 
 impl Profile {
+    /// 严格校验预设参数范围，防止 Moonlight Qt CLI 参数注入（如 `-` 前缀）或越界码率/分辨率
+    pub fn validate(&self) -> AppResult<()> {
+        if self.id.is_empty()
+            || self.id.len() > 64
+            || !self
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return Err(AppError::InvalidInput(format!(
+                "预设 ID 仅允许 1-64 位字母数字/短横线/下划线: {}",
+                self.id
+            )));
+        }
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > 64 || name.chars().any(|c| c.is_control()) {
+            return Err(AppError::InvalidInput("预设名称必须为 1-64 个可打印字符".to_string()));
+        }
+        validate_resolution_spec(&self.resolution)?;
+        if self.fps == 0 || self.fps > 500 {
+            return Err(AppError::InvalidInput(format!(
+                "帧率必须在 1..=500 之间（收到 {}）",
+                self.fps
+            )));
+        }
+        if self.bitrate_kbps < 500 || self.bitrate_kbps > 500_000 {
+            return Err(AppError::InvalidInput(format!(
+                "码率必须在 500..=500000 kbps 之间（收到 {}）",
+                self.bitrate_kbps
+            )));
+        }
+        validate_host_app_name(&self.host_app)?;
+        Ok(())
+    }
+
     pub fn apply_overrides(&self, ov: &ProfileOverrides) -> Self {
         let mut p = self.clone();
         if let Some(r) = &ov.resolution {
@@ -170,6 +206,44 @@ impl Profile {
         }
         p
     }
+}
+
+pub fn validate_resolution_spec(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("native") {
+        return Ok("native".to_string());
+    }
+    let Some((w_s, h_s)) = trimmed.split_once('x').or_else(|| trimmed.split_once('X')) else {
+        return Err(AppError::InvalidInput(format!(
+            "分辨率格式无效（需为 native 或 宽x高）: {raw}"
+        )));
+    };
+    let w: u32 = w_s
+        .parse()
+        .map_err(|_| AppError::InvalidInput(format!("分辨率宽度无效: {raw}")))?;
+    let h: u32 = h_s
+        .parse()
+        .map_err(|_| AppError::InvalidInput(format!("分辨率高度无效: {raw}")))?;
+    if !(320..=7680).contains(&w) || !(240..=4320).contains(&h) {
+        return Err(AppError::InvalidInput(format!(
+            "分辨率超出支持范围 (320x240 .. 7680x4320): {w}x{h}"
+        )));
+    }
+    Ok(format!("{w}x{h}"))
+}
+
+pub fn validate_host_app_name(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 128
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(AppError::InvalidInput(format!(
+            "非法的远程应用名（不可为空、不可包含控制字符、不可由 '-' 开头）: {raw:?}"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 pub fn builtin_profiles() -> Vec<Profile> {

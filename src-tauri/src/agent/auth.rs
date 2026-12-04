@@ -1,8 +1,8 @@
 use crate::config::{app_data_dir, TrustedPeer};
 use crate::error::{AppError, AppResult};
 use crate::secrets::{
-    dpapi_protect, dpapi_unprotect, restrict_file_to_current_user, secure_wipe_and_remove,
-    verify_file_acl_restrictive,
+    dpapi_protect, dpapi_unprotect, secure_wipe_and_remove, verify_file_acl_restrictive,
+    write_restricted_secret_file,
 };
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -20,11 +20,13 @@ const KEYRING_IDENTITY: &str = "ed25519-identity-seed";
 const MAX_SKEW_SECS: i64 = 60;
 const NONCE_TTL_SECS: i64 = 300;
 const MAX_NONCE_ENTRIES: usize = 20_000;
+const MAX_NONCE_PER_KEY: usize = 4_096;
 
-/// 参与 Ed25519 请求签名的关键控制/上传请求头（小写规范化后按字典序拼接）
+/// 参与 Ed25519 请求签名的关键控制/上传/目标绑定请求头（小写规范化后按字典序拼接）
 pub const SIGNED_EXTRA_HEADERS: &[&str] = &[
     "x-chunk-index",
     "x-chunk-sha256",
+    "x-rl-target-key",
     "x-total-chunks",
     "x-total-size",
     "x-upload-filename",
@@ -101,7 +103,7 @@ impl DeviceIdentity {
                         let mut arr = [0u8; 32];
                         arr.copy_from_slice(&bytes);
                         let id = Self::from_seed(arr);
-                        let _ = Self::persist_seed(&arr, &dpapi_file);
+                        Self::persist_seed(&arr, &dpapi_file)?;
                         secure_wipe_and_remove(&legacy_file);
                         return Ok(id);
                     }
@@ -124,12 +126,8 @@ impl DeviceIdentity {
             return Ok(());
         }
 
-        if let Some(parent) = dpapi_file.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let encrypted = dpapi_protect(seed)?;
-        fs::write(dpapi_file, &encrypted)?;
-        restrict_file_to_current_user(dpapi_file)?;
+        write_restricted_secret_file(dpapi_file, &encrypted)?;
         Ok(())
     }
 
@@ -260,21 +258,19 @@ impl NonceReplayGuard {
         let mut map = self
             .seen
             .lock()
-            .map_err(|_| AppError::Auth("Nonce 锁异常".to_string()))?;
-        map.retain(|_, ts| now - *ts <= NONCE_TTL_SECS);
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, ts| now.saturating_sub(*ts) <= NONCE_TTL_SECS);
         let composite = format!("{key_id}:{nonce}");
         if map.contains_key(&composite) {
             return Err(AppError::Auth("检测到重放请求 (nonce 重复)".to_string()));
         }
-        // 容量硬上限保护，防止 60 秒窗口内大量随机 nonce 耗尽内存
-        if map.len() >= MAX_NONCE_ENTRIES {
-            let mut entries: Vec<(String, i64)> =
-                map.iter().map(|(k, v)| (k.clone(), *v)).collect();
-            entries.sort_by_key(|(_, ts)| *ts);
-            let evict_count = map.len() / 4 + 1;
-            for (k, _) in entries.into_iter().take(evict_count) {
-                map.remove(&k);
-            }
+        // Fail-closed 容量保护：绝不淘汰仍在有效重放窗口内的未过期 nonce，并限制单 key 占比防止跨客户端饥饿
+        let key_prefix = format!("{key_id}:");
+        let per_key_count = map.keys().filter(|k| k.starts_with(&key_prefix)).count();
+        if per_key_count >= MAX_NONCE_PER_KEY || map.len() >= MAX_NONCE_ENTRIES {
+            return Err(AppError::Auth(
+                "防重放缓存已满（存在过多未过期请求），请稍后重试".to_string(),
+            ));
         }
         map.insert(composite, now);
         Ok(())
@@ -282,8 +278,43 @@ impl NonceReplayGuard {
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.seen.lock().unwrap().len()
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
+}
+
+/// 在读取请求体之前先做轻量前置校验（时间戳、nonce 长度、受信任客户端查表、目标绑定），防未认证大包内存耗尽
+pub fn precheck_auth_headers(
+    trusted_clients: &[TrustedPeer],
+    headers: &AuthHeaders,
+    extra_headers: &BTreeMap<String, String>,
+    local_host_key_id: Option<&str>,
+    now_ts: i64,
+) -> AppResult<TrustedPeer> {
+    // 使用无符号 abs_diff 避免 i64::MIN 减法溢出或负绝对值绕过
+    if now_ts.abs_diff(headers.ts) > MAX_SKEW_SECS as u64 {
+        return Err(AppError::Auth(format!(
+            "时间戳超出 ±{MAX_SKEW_SECS}s 窗口"
+        )));
+    }
+    if headers.nonce.len() < 8 || headers.nonce.len() > 128 {
+        return Err(AppError::Auth("Nonce 长度不合法".to_string()));
+    }
+    // 若客户端携带目标主机绑定头 X-RL-Target-Key，必须与本机 key_id 严格一致（防跨主机重放）
+    if let (Some(expected_host), Some(target_hdr)) =
+        (local_host_key_id, extra_headers.get("x-rl-target-key"))
+    {
+        if !target_hdr.trim().is_empty() && !target_hdr.trim().eq_ignore_ascii_case(expected_host) {
+            return Err(AppError::Auth(
+                "请求目标主机绑定 (X-RL-Target-Key) 与本机不匹配，疑似跨主机重放".to_string(),
+            ));
+        }
+    }
+
+    trusted_clients
+        .iter()
+        .find(|p| p.key_id == headers.key_id)
+        .cloned()
+        .ok_or_else(|| AppError::Auth(format!("未知或未互信客户端: {}", headers.key_id)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -297,20 +328,38 @@ pub fn verify_signed_request(
     headers: &AuthHeaders,
     now_ts: i64,
 ) -> AppResult<TrustedPeer> {
-    if (now_ts - headers.ts).abs() > MAX_SKEW_SECS {
-        return Err(AppError::Auth(format!(
-            "时间戳超出 ±{MAX_SKEW_SECS}s 窗口"
-        )));
-    }
-    if headers.nonce.len() < 8 || headers.nonce.len() > 128 {
-        return Err(AppError::Auth("Nonce 长度不合法".to_string()));
-    }
+    verify_signed_request_for_host(
+        trusted_clients,
+        replay_guard,
+        method,
+        path_and_query,
+        extra_headers,
+        body,
+        headers,
+        None,
+        now_ts,
+    )
+}
 
-    let peer = trusted_clients
-        .iter()
-        .find(|p| p.key_id == headers.key_id)
-        .cloned()
-        .ok_or_else(|| AppError::Auth(format!("未知或未互信客户端: {}", headers.key_id)))?;
+#[allow(clippy::too_many_arguments)]
+pub fn verify_signed_request_for_host(
+    trusted_clients: &[TrustedPeer],
+    replay_guard: &NonceReplayGuard,
+    method: &str,
+    path_and_query: &str,
+    extra_headers: &BTreeMap<String, String>,
+    body: &[u8],
+    headers: &AuthHeaders,
+    local_host_key_id: Option<&str>,
+    now_ts: i64,
+) -> AppResult<TrustedPeer> {
+    let peer = precheck_auth_headers(
+        trusted_clients,
+        headers,
+        extra_headers,
+        local_host_key_id,
+        now_ts,
+    )?;
 
     let pub_bytes = B64
         .decode(&peer.public_key_b64)
@@ -499,14 +548,63 @@ mod tests {
     }
 
     #[test]
-    fn nonce_guard_respects_capacity_bound() {
+    fn nonce_guard_fails_closed_without_evicting_unexpired_and_blocks_i64_min_ts() {
         let guard = NonceReplayGuard::default();
-        let now = 1_700_000_000;
-        for i in 0..(MAX_NONCE_ENTRIES + 50) {
+        let now = 1_700_000_000i64;
+        for i in 0..MAX_NONCE_PER_KEY {
             guard
                 .check_and_record("k1", &format!("nonce-{i:08}"), now)
                 .unwrap();
         }
-        assert!(guard.len() <= MAX_NONCE_ENTRIES);
+        // 单 key 达到配额后 fail closed，绝不淘汰未过期 nonce（防重放绕过）
+        assert!(guard.check_and_record("k1", "nonce-overflow", now).is_err());
+        // 原有未过期 nonce 仍然存在并拒绝重放
+        assert!(guard.check_and_record("k1", "nonce-00000000", now).is_err());
+        // 其他受信任客户端不受 k1 刷量影响
+        assert!(guard.check_and_record("k2", "nonce-other", now).is_ok());
+
+        // 过期后可正常清理并接纳新请求
+        assert!(guard
+            .check_and_record("k1", "nonce-after-ttl", now + NONCE_TTL_SECS + 1)
+            .is_ok());
+
+        // i64::MIN 减法溢出攻击必须被 abs_diff 拒绝（不可 panic 不可绕过）
+        let id = DeviceIdentity::generate();
+        let trusted = mk_trusted(&id);
+        let bad_ts = now.wrapping_sub(i64::MIN);
+        let bad_headers = AuthHeaders {
+            key_id: id.key_id.clone(),
+            ts: bad_ts,
+            nonce: "12345678".to_string(),
+            sig: B64.encode([0u8; 64]),
+        };
+        assert!(verify_signed_request(
+            &trusted,
+            &guard,
+            "GET",
+            "/v1/metrics",
+            &BTreeMap::new(),
+            &[],
+            &bad_headers,
+            now,
+        )
+        .is_err());
+
+        // X-RL-Target-Key 跨主机绑定不匹配必须拒绝
+        let mut target_hdr = BTreeMap::new();
+        target_hdr.insert("x-rl-target-key".to_string(), "host-A".to_string());
+        let signed = id.sign_request("GET", "/v1/metrics", &target_hdr, &[]);
+        assert!(verify_signed_request_for_host(
+            &trusted,
+            &guard,
+            "GET",
+            "/v1/metrics",
+            &target_hdr,
+            &[],
+            &signed,
+            Some("host-B"),
+            signed.ts,
+        )
+        .is_err());
     }
 }

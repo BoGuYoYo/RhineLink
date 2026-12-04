@@ -29,7 +29,7 @@ struct RawNode {
     #[serde(rename = "OS", default)]
     os: String,
     #[serde(rename = "TailscaleIPs", default)]
-    tailscale_ips: Vec<String>,
+    tailscale_ips: Option<Vec<String>>,
     #[serde(rename = "Online", default)]
     online: bool,
     #[serde(rename = "LastSeen")]
@@ -47,7 +47,7 @@ fn first_ipv4(ips: &[String]) -> Option<String> {
 }
 
 fn convert_node(raw: RawNode, is_self: bool) -> Option<TsPeer> {
-    let ip4 = first_ipv4(&raw.tailscale_ips)?;
+    let ip4 = first_ipv4(raw.tailscale_ips.as_deref().unwrap_or(&[]))?;
     let link = if is_self {
         LinkKind::Direct {
             endpoint: "local".to_string(),
@@ -109,13 +109,13 @@ pub fn parse_status_json(json_str: &str) -> AppResult<TailscaleSnapshot> {
 
 pub async fn fetch_status(tailscale_exe: &Path) -> AppResult<TailscaleSnapshot> {
     let mut cmd = Command::new(tailscale_exe);
-    cmd.args(["status", "--json"]);
+    cmd.args(["status", "--json"]).kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
-    let output = cmd
-        .output()
+    let output = tokio::time::timeout(std::time::Duration::from_secs(8), cmd.output())
         .await
+        .map_err(|_| AppError::Tailscale("执行 tailscale status 超时（>8s）".to_string()))?
         .map_err(|e| AppError::Tailscale(format!("执行 tailscale status 失败: {e}")))?;
 
     if !output.status.success() {
@@ -132,13 +132,13 @@ pub async fn fetch_status(tailscale_exe: &Path) -> AppResult<TailscaleSnapshot> 
 
 pub async fn get_self_ipv4(tailscale_exe: &Path) -> AppResult<Ipv4Addr> {
     let mut cmd = Command::new(tailscale_exe);
-    cmd.args(["ip", "-4"]);
+    cmd.args(["ip", "-4"]).kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
-    let output = cmd
-        .output()
+    let output = tokio::time::timeout(std::time::Duration::from_secs(6), cmd.output())
         .await
+        .map_err(|_| AppError::Tailscale("执行 tailscale ip -4 超时".to_string()))?
         .map_err(|e| AppError::Tailscale(format!("执行 tailscale ip -4 失败: {e}")))?;
     if !output.status.success() {
         return Err(AppError::Tailscale(
@@ -214,5 +214,24 @@ mod tests {
                 region: "hkg".to_string()
             }
         );
+    }
+
+    #[test]
+    fn parse_needs_login_with_null_tailscale_ips() {
+        let needs_login_json = r#"{
+          "Version": "1.106.4",
+          "BackendState": "NeedsLogin",
+          "Self": {
+            "ID": "self-0",
+            "HostName": "FreshPC",
+            "TailscaleIPs": null,
+            "Online": false
+          },
+          "Peer": null
+        }"#;
+        let snap = parse_status_json(needs_login_json).expect("null TailscaleIPs should parse");
+        assert!(!snap.logged_in);
+        assert!(snap.self_node.is_none());
+        assert!(snap.peers.is_empty());
     }
 }

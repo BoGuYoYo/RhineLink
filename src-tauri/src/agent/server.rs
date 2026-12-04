@@ -37,7 +37,10 @@ impl Default for AgentServerController {
 
 impl AgentServerController {
     pub fn lifecycle(&self) -> AgentLifecycle {
-        self.lifecycle.read().unwrap().clone()
+        self.lifecycle
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn bound_address(&self) -> Option<String> {
@@ -51,19 +54,13 @@ impl AgentServerController {
         matches!(self.lifecycle(), AgentLifecycle::Running(_))
     }
 
-    /// 优雅关闭 Host Agent 并等待底层 Tokio server 任务完全退出、监听端口彻底释放，
-    /// 避免 stop() 后紧接着 start() 发生端口仍被占用的竞态。
-    pub async fn stop(&self) {
-        let handle = {
-            let mut guard = self.running.lock().await;
-            guard.take()
-        };
-
-        if let Some(mut h) = handle {
+    async fn stop_locked(&self, guard: &mut Option<RunningHandle>) {
+        if let Some(mut h) = guard.take() {
             if let Some(tx) = h.shutdown_tx.take() {
                 let _ = tx.send(());
             }
-            match tokio::time::timeout(std::time::Duration::from_secs(5), &mut h.join_handle).await {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), &mut h.join_handle).await
+            {
                 Ok(_) => {}
                 Err(_) => {
                     tracing::warn!("Host Agent 5 秒内未优雅退出，强制中止任务");
@@ -72,19 +69,27 @@ impl AgentServerController {
                 }
             }
         }
+        let mut lc = self.lifecycle.write().unwrap_or_else(|e| e.into_inner());
+        *lc = AgentLifecycle::Stopped;
+    }
 
-        if let Ok(mut lc) = self.lifecycle.write() {
-            *lc = AgentLifecycle::Stopped;
-        }
+    /// 优雅关闭 Host Agent 并持有互斥锁等待底层 Tokio server 任务完全退出、监听端口彻底释放，
+    /// 彻底杜绝并发 stop()/start() 导致的 EADDRINUSE 或状态覆盖竞态。
+    pub async fn stop(&self) {
+        let mut guard = self.running.lock().await;
+        self.stop_locked(&mut guard).await;
     }
 
     /// 绑定到本机 Tailscale 100.x IP 启动 Host Agent；若 Tailscale 未连接则仅绑定 127.0.0.1
     pub async fn start(&self, state: AgentState) -> AppResult<SocketAddr> {
-        let (port, ts_path) = {
-            let cfg = state.config.read().unwrap();
-            let tools = detect_all_tools(&cfg.paths);
-            (cfg.host.agent_port, tools.tailscale.path)
+        let (port, paths) = {
+            let cfg = state.config.read().unwrap_or_else(|e| e.into_inner());
+            (cfg.host.agent_port, cfg.paths.clone())
         };
+        let ts_path = tokio::task::spawn_blocking(move || detect_all_tools(&paths).tailscale.path)
+            .await
+            .ok()
+            .flatten();
 
         let bind_ip: Ipv4Addr = match ts_path {
             Some(path) => match get_self_ipv4(PathBuf::from(path).as_path()).await {
@@ -101,17 +106,15 @@ impl AgentServerController {
         self.start_on_addr(addr, state).await
     }
 
-    /// 绑定指定地址启动 Agent（供生产与集成测试复用，串行化 stop -> bind -> spawn）
+    /// 绑定指定地址启动 Agent（全程持有 running 锁串行化 stop -> bind -> spawn）
     pub async fn start_on_addr(&self, addr: SocketAddr, state: AgentState) -> AppResult<SocketAddr> {
-        // 先彻底停止并等待旧端口释放
-        self.stop().await;
-
         let mut guard = self.running.lock().await;
+        self.stop_locked(&mut guard).await;
+
         let listener = TcpListener::bind(addr).await.map_err(|e| {
             let msg = format!("绑定 Host Agent 地址 {addr} 失败: {e}");
-            if let Ok(mut lc) = self.lifecycle.write() {
-                *lc = AgentLifecycle::Failed(msg.clone());
-            }
+            let mut lc = self.lifecycle.write().unwrap_or_else(|e| e.into_inner());
+            *lc = AgentLifecycle::Failed(msg.clone());
             AppError::Agent(msg)
         })?;
         let local_addr = listener.local_addr()?;
@@ -119,7 +122,8 @@ impl AgentServerController {
         let router = build_router(state);
         let (tx, rx) = oneshot::channel::<()>();
 
-        if let Ok(mut lc) = self.lifecycle.write() {
+        {
+            let mut lc = self.lifecycle.write().unwrap_or_else(|e| e.into_inner());
             *lc = AgentLifecycle::Running(local_addr);
         }
 
@@ -137,15 +141,15 @@ impl AgentServerController {
 
             match server.await {
                 Ok(()) => {
-                    if let Ok(mut lc) = lc_ref.write() {
-                        if matches!(*lc, AgentLifecycle::Running(a) if a == local_addr) {
-                            *lc = AgentLifecycle::Stopped;
-                        }
+                    let mut lc = lc_ref.write().unwrap_or_else(|e| e.into_inner());
+                    if matches!(*lc, AgentLifecycle::Running(a) if a == local_addr) {
+                        *lc = AgentLifecycle::Stopped;
                     }
                 }
                 Err(e) => {
                     tracing::error!("Host Agent 异常退出: {e}");
-                    if let Ok(mut lc) = lc_ref.write() {
+                    let mut lc = lc_ref.write().unwrap_or_else(|e| e.into_inner());
+                    if matches!(*lc, AgentLifecycle::Running(a) if a == local_addr) {
                         *lc = AgentLifecycle::Failed(e.to_string());
                     }
                 }
