@@ -1,6 +1,9 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { beforeEach, describe, expect, it } from "vitest";
 import { LatencyBadge } from "@/components/LatencyBadge";
+import { Sidebar } from "@/components/Sidebar";
+import { Devices } from "@/pages/Devices";
 import { useAppStore } from "@/stores/appStore";
 
 describe("LatencyBadge", () => {
@@ -28,19 +31,32 @@ describe("LatencyBadge", () => {
 
   it("renders offline state", () => {
     render(
-      <LatencyBadge online={false} link={{ kind: "unknown" }} latencyMs={null} />
+      <LatencyBadge
+        online={false}
+        link={{ kind: "unknown" }}
+        latencyMs={null}
+      />
     );
     expect(screen.getByText("离线")).toBeInTheDocument();
   });
 });
 
 describe("useAppStore", () => {
+  beforeEach(() => {
+    useAppStore.setState({
+      transfers: [],
+      runtimeProgress: {},
+      selectedDeviceIp: null,
+      devicesViewMode: "detail",
+    });
+  });
+
   it("upserts transfer progress without duplicating transfer_id", () => {
     const store = useAppStore.getState();
     store.upsertTransferProgress({
       transfer_id: "tx-1",
       filename: "report.pdf",
-      target_host: "Home-3070",
+      target_host: "702-25",
       method: "agent",
       bytes_sent: 4096,
       total_bytes: 8192,
@@ -51,7 +67,7 @@ describe("useAppStore", () => {
     store.upsertTransferProgress({
       transfer_id: "tx-1",
       filename: "report.pdf",
-      target_host: "Home-3070",
+      target_host: "702-25",
       method: "agent",
       bytes_sent: 8192,
       total_bytes: 8192,
@@ -85,6 +101,160 @@ describe("useAppStore", () => {
       percent: 50,
       message: "下载中",
     });
-    expect(useAppStore.getState().runtimeProgress["moonlight"]?.percent).toBe(50);
+    expect(useAppStore.getState().runtimeProgress["moonlight"]?.percent).toBe(
+      50
+    );
+  });
+
+  it("selects device and switches detail/all view modes", () => {
+    const store = useAppStore.getState();
+    store.setDevicesViewMode("all");
+    expect(useAppStore.getState().devicesViewMode).toBe("all");
+    store.selectDevice("100.99.15.25");
+    expect(useAppStore.getState().selectedDeviceIp).toBe("100.99.15.25");
+    expect(useAppStore.getState().devicesViewMode).toBe("detail");
+  });
+});
+
+describe("Light Desktop Workspace (Sidebar + Devices Hero)", () => {
+  beforeEach(() => {
+    useAppStore.setState({
+      selectedDeviceIp: "100.99.15.25",
+      devicesViewMode: "detail",
+      config: {
+        version: 1,
+        role: ["host", "client"],
+        autostart: false,
+        language: "zh-CN",
+        log_level: "info",
+        hotkey: "Ctrl+Alt+Shift+R",
+        onboarding_completed: true,
+        github_mirror: "",
+        paths: { tailscale: "", sunshine: "", moonlight: "" },
+        host: {
+          enabled: true,
+          agent_port: 47100,
+          adapter_name: "",
+          output_name: "",
+          virtual_display: "none",
+          download_dir: "%USERPROFILE%\\Downloads\\RhineLink",
+          allowed_download_roots: [],
+          sunshine_user: "rhinelink",
+          expose_device_fingerprint: false,
+        },
+        client: {
+          default_profile: "office",
+          clipboard_sync: "both",
+          show_session_overlay: true,
+        },
+        devices: [],
+        profile: [
+          {
+            id: "office",
+            name: "办公清晰",
+            description: "原生 60fps",
+            builtin: true,
+            resolution: "native",
+            fps: 60,
+            bitrate_kbps: 20000,
+            codec: "HEVC",
+            yuv444: true,
+            vsync: true,
+            frame_pacing: true,
+            absolute_mouse: true,
+            display_mode: "borderless",
+            capture_system_keys: "fullscreen",
+            audio_config: "stereo",
+            multi_controller: false,
+            background_gamepad: false,
+            performance_overlay: false,
+            quit_after: false,
+            keep_awake: true,
+            host_app: "RL·Desktop",
+            host_actions: ["keep_awake"],
+          },
+        ],
+        trusted_clients: [],
+      },
+      tailscale: {
+        version: "1.106.4",
+        backend_state: "Running",
+        logged_in: true,
+        self_node: {
+          id: "self",
+          hostname: "WORKSTATION",
+          dns_name: "workstation.ts.net",
+          ip4: "100.99.15.12",
+          os: "windows",
+          online: true,
+          is_self: true,
+          last_seen: null,
+          link: { kind: "direct", endpoint: "local" },
+          latency_ms: 1,
+          rhinelink: null,
+        },
+        peers: [
+          {
+            id: "p1",
+            hostname: "702-25",
+            dns_name: "702-25.ts.net",
+            ip4: "100.99.15.25",
+            os: "windows",
+            online: true,
+            is_self: false,
+            last_seen: null,
+            link: { kind: "direct", endpoint: "192.168.1.25:41641" },
+            latency_ms: 8,
+            rhinelink: {
+              hostname: "702-25",
+              version: "0.1.0",
+              sunshine_ready: true,
+              paired_with_client: true,
+              trusted: true,
+              capabilities: ["files"],
+              mac_address: "AA:BB:CC:DD:EE:25",
+              gpu_name: "NVIDIA GeForce RTX 4070",
+            },
+          },
+          {
+            id: "p2",
+            hostname: "S-44",
+            dns_name: "s-44.ts.net",
+            ip4: "100.99.15.44",
+            os: "windows",
+            online: false,
+            is_self: false,
+            last_seen: null,
+            link: { kind: "unknown" },
+            latency_ms: null,
+            rhinelink: null,
+          },
+        ],
+      },
+    });
+  });
+
+  it("renders selected peer hero focus card, action dock, quick launch, and switches peer via sidebar", () => {
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <Sidebar />
+        <Devices />
+      </MemoryRouter>
+    );
+
+    expect(screen.getByRole("heading", { name: "702-25" })).toBeInTheDocument();
+    expect(screen.getByText("开始远程控制")).toBeInTheDocument();
+    expect(screen.getByText("办公模式")).toBeInTheDocument();
+    expect(screen.getByText("游戏模式")).toBeInTheDocument();
+    expect(screen.getByText("快速启动")).toBeInTheDocument();
+
+    // Switch to offline peer via sidebar
+    fireEvent.click(screen.getByRole("button", { name: /S-44/ }));
+    expect(screen.getByRole("heading", { name: "S-44" })).toBeInTheDocument();
+    expect(screen.getByText("发送 WOL 远程唤醒")).toBeInTheDocument();
+
+    // Switch to all devices view
+    fireEvent.click(screen.getByRole("button", { name: "全部设备" }));
+    expect(screen.getByRole("heading", { name: "全部设备" })).toBeInTheDocument();
   });
 });

@@ -36,7 +36,6 @@ export function Connect() {
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
   const [selectedDisplay, setSelectedDisplay] = useState<string>("");
 
-  // 临时覆盖项
   const [resolution, setResolution] = useState("native");
   const [fps, setFps] = useState(60);
   const [bitrateMbps, setBitrateMbps] = useState(20);
@@ -59,18 +58,32 @@ export function Connect() {
 
   useEffect(() => {
     if (!hostIp) return;
+    let cancelled = false;
+    setPingRes(null);
+    setRec(null);
+    setDisplays([]);
+    setSelectedDisplay("");
+
     api
       .pingDevice(hostIp)
       .then(([p, r]) => {
-        setPingRes(p);
-        setRec(r);
+        if (!cancelled) {
+          setPingRes(p);
+          setRec(r);
+        }
       })
       .catch(() => {});
 
     api
       .getRemoteDisplays(hostIp)
-      .then((list) => setDisplays(list))
+      .then((list) => {
+        if (!cancelled) setDisplays(list);
+      })
       .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
   }, [hostIp]);
 
   const handleLaunch = async () => {
@@ -78,7 +91,10 @@ export function Connect() {
       try {
         await api.selectRemoteDisplay(hostIp, selectedDisplay);
       } catch (err) {
-        pushToast("warn", `切换远程显示器未生效（将继续连接）: ${String(err)}`);
+        pushToast(
+          "warn",
+          `切换远程显示器未生效（将继续连接）: ${String(err)}`
+        );
       }
     }
     const ok = await connect({
@@ -107,35 +123,36 @@ export function Connect() {
         <button
           type="button"
           onClick={() => navigate("/")}
-          className="rounded-lg border border-obsidian-700 bg-obsidian-900 p-2 text-slate-300 hover:text-slate-100"
+          aria-label="返回设备详情"
+          className="rounded-xl border border-chrome-200 bg-chrome-50 p-2 text-ink-700 transition hover:border-brand-500 hover:bg-white hover:text-brand-600"
         >
-          <ArrowLeft className="h-4 w-4" />
+          <ArrowLeft className="h-4 w-4" strokeWidth={1.75} />
         </button>
         <div>
-          <h1 className="text-xl font-semibold text-slate-100">
-            连接配置 · {hostName}
+          <h1 className="text-[20px] font-bold tracking-tight text-ink-900">
+            高级连接配置 · {hostName}
           </h1>
-          <div className="font-mono text-xs text-slate-400">{hostIp}</div>
+          <div className="font-mono text-xs text-ink-500">{hostIp}</div>
         </div>
       </div>
 
       {/* Link quality recommendation */}
       {rec && (
         <div
-          className={`flex items-center justify-between gap-4 rounded-xl border px-4 py-3 text-xs ${
+          className={`flex flex-wrap items-center justify-between gap-4 rounded-2xl border px-4 py-3 text-xs ${
             rec.game_ready
-              ? "border-rhine-emerald/30 bg-rhine-emerald/10 text-rhine-emerald"
-              : "border-rhine-amber/40 bg-rhine-amber/10 text-rhine-gold"
+              ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+              : "border-amber-200 bg-amber-50 text-amber-800"
           }`}
         >
           <div className="flex items-center gap-2">
-            <Sparkles className="h-4 w-4 shrink-0" />
+            <Sparkles className="h-4 w-4 shrink-0" strokeWidth={1.75} />
             <span>{rec.reason}</span>
           </div>
           <button
             type="button"
             onClick={() => setSelectedId(rec.profile_id)}
-            className="shrink-0 rounded-md border border-current px-2.5 py-1 font-medium hover:bg-white/10"
+            className="shrink-0 rounded-lg border border-current bg-white/70 px-3 py-1 font-semibold transition hover:bg-white"
           >
             套用推荐预设
           </button>
@@ -144,7 +161,7 @@ export function Connect() {
 
       {/* Profile Picker */}
       <div>
-        <div className="mb-2.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
+        <div className="mb-2.5 text-xs font-semibold text-ink-700">
           1. 选择场景预设
         </div>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
@@ -155,21 +172,21 @@ export function Connect() {
                 key={p.id}
                 type="button"
                 onClick={() => setSelectedId(p.id)}
-                className={`rounded-xl border p-4 text-left transition ${
+                className={`rounded-2xl border p-4 text-left transition ${
                   active
-                    ? "border-rhine-amber bg-rhine-amber/10"
-                    : "border-obsidian-700 bg-obsidian-900 hover:border-obsidian-600"
+                    ? "border-brand-500 bg-brand-50/60 shadow-card"
+                    : "border-chrome-200 bg-white hover:border-chrome-300"
                 }`}
               >
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold text-slate-100">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-semibold text-ink-900">
                     {p.name}
                   </span>
-                  <span className="font-mono text-[11px] text-rhine-cyan">
+                  <span className="font-mono text-[11px] font-medium text-brand-600">
                     {p.fps}fps · {Math.round(p.bitrate_kbps / 1000)}M
                   </span>
                 </div>
-                <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
+                <p className="mt-1.5 text-xs leading-relaxed text-ink-500">
                   {p.description || p.host_app}
                 </p>
               </button>
@@ -179,18 +196,20 @@ export function Connect() {
       </div>
 
       {/* Overrides panel */}
-      <div className="rounded-xl border border-obsidian-700 bg-obsidian-900 p-5">
-        <div className="mb-4 text-xs font-semibold uppercase tracking-wider text-slate-400">
+      <div className="rounded-2xl border border-chrome-200 bg-white p-5 shadow-card">
+        <div className="mb-4 text-xs font-semibold text-ink-700">
           2. 本次连接参数微调（不修改永久预设）
         </div>
 
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           <div>
-            <label className="mb-1 block text-xs text-slate-400">分辨率</label>
+            <label className="mb-1 block text-xs font-medium text-ink-700">
+              分辨率
+            </label>
             <select
               value={resolution}
               onChange={(e) => setResolution(e.target.value)}
-              className="w-full rounded-lg border border-obsidian-600 bg-obsidian-950 px-3 py-2 text-xs text-slate-100"
+              className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 text-xs text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
             >
               <option value="native">跟随本机原生分辨率 (native)</option>
               <option value="1280x720">1280 × 720 (720p)</option>
@@ -201,8 +220,11 @@ export function Connect() {
           </div>
 
           <div>
-            <label className="mb-1 block text-xs text-slate-400">
-              目标帧率: <span className="font-mono text-rhine-cyan">{fps} FPS</span>
+            <label className="mb-1 block text-xs font-medium text-ink-700">
+              目标帧率:{" "}
+              <span className="font-mono font-semibold text-brand-600">
+                {fps} FPS
+              </span>
             </label>
             <input
               type="range"
@@ -211,14 +233,16 @@ export function Connect() {
               step={15}
               value={fps}
               onChange={(e) => setFps(Number(e.target.value))}
-              className="w-full accent-rhine-amber"
+              className="mt-1.5 w-full accent-brand-600"
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-xs text-slate-400">
+            <label className="mb-1 block text-xs font-medium text-ink-700">
               视频码率:{" "}
-              <span className="font-mono text-rhine-gold">{bitrateMbps} Mbps</span>
+              <span className="font-mono font-semibold text-brand-600">
+                {bitrateMbps} Mbps
+              </span>
             </label>
             <input
               type="range"
@@ -227,30 +251,34 @@ export function Connect() {
               step={2}
               value={bitrateMbps}
               onChange={(e) => setBitrateMbps(Number(e.target.value))}
-              className="w-full accent-rhine-amber"
+              className="mt-1.5 w-full accent-brand-600"
             />
           </div>
 
           <div>
-            <label className="mb-1 block text-xs text-slate-400">视频编码器</label>
+            <label className="mb-1 block text-xs font-medium text-ink-700">
+              视频编码器
+            </label>
             <select
               value={codec}
               onChange={(e) => setCodec(e.target.value as VideoCodec)}
-              className="w-full rounded-lg border border-obsidian-600 bg-obsidian-950 px-3 py-2 text-xs text-slate-100"
+              className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 text-xs text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
             >
-              <option value="HEVC">HEVC (H.265 · RTX 3070 主力推荐)</option>
+              <option value="HEVC">HEVC (H.265 · 主流硬件编码推荐)</option>
               <option value="H.264">H.264 (最高兼容性)</option>
-              <option value="AV1">AV1 (需 40 系/新一代硬件编码)</option>
+              <option value="AV1">AV1 (新一代硬件编码)</option>
               <option value="auto">自动协商 (auto)</option>
             </select>
           </div>
 
           <div>
-            <label className="mb-1 block text-xs text-slate-400">显示模式</label>
+            <label className="mb-1 block text-xs font-medium text-ink-700">
+              显示模式
+            </label>
             <select
               value={displayMode}
               onChange={(e) => setDisplayMode(e.target.value as DisplayMode)}
-              className="w-full rounded-lg border border-obsidian-600 bg-obsidian-950 px-3 py-2 text-xs text-slate-100"
+              className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 text-xs text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
             >
               <option value="borderless">无边框窗口 (办公切屏快)</option>
               <option value="fullscreen">独占全屏 (游戏最低延迟)</option>
@@ -260,14 +288,14 @@ export function Connect() {
 
           {displays.length > 0 && (
             <div>
-              <label className="mb-1 flex items-center gap-1.5 text-xs text-slate-400">
-                <Monitor className="h-3.5 w-3.5" />
+              <label className="mb-1 flex items-center gap-1.5 text-xs font-medium text-ink-700">
+                <Monitor className="h-3.5 w-3.5" strokeWidth={1.75} />
                 被控端串流显示器
               </label>
               <select
                 value={selectedDisplay}
                 onChange={(e) => setSelectedDisplay(e.target.value)}
-                className="w-full rounded-lg border border-obsidian-600 bg-obsidian-950 px-3 py-2 text-xs text-slate-100"
+                className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 text-xs text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
               >
                 <option value="">保持被控端当前配置</option>
                 {displays.map((d) => (
@@ -281,13 +309,13 @@ export function Connect() {
           )}
         </div>
 
-        <div className="mt-4 flex flex-wrap gap-5 border-t border-obsidian-800 pt-4 text-xs text-slate-300">
+        <div className="mt-4 flex flex-wrap gap-5 border-t border-chrome-200 pt-4 text-xs text-ink-700">
           <label className="flex items-center gap-2">
             <input
               type="checkbox"
               checked={yuv444}
               onChange={(e) => setYuv444(e.target.checked)}
-              className="accent-rhine-amber"
+              className="accent-brand-600"
             />
             YUV 4:4:4 文字清晰模式
           </label>
@@ -296,7 +324,7 @@ export function Connect() {
               type="checkbox"
               checked={perfOverlay}
               onChange={(e) => setPerfOverlay(e.target.checked)}
-              className="accent-rhine-amber"
+              className="accent-brand-600"
             />
             显示 Moonlight 性能浮层 (Ctrl+Alt+Shift+S)
           </label>
@@ -305,7 +333,7 @@ export function Connect() {
               type="checkbox"
               checked={autoPair}
               onChange={(e) => setAutoPair(e.target.checked)}
-              className="accent-rhine-amber"
+              className="accent-brand-600"
             />
             未配对时自动通过 Agent 转发 PIN
           </label>
@@ -313,7 +341,7 @@ export function Connect() {
       </div>
 
       <div className="flex items-center justify-between">
-        <div className="font-mono text-xs text-slate-400">
+        <div className="font-mono text-xs text-ink-500">
           {pingRes?.latency_ms != null
             ? `最近测速延迟: ${pingRes.latency_ms}ms`
             : "准备就绪"}
@@ -321,9 +349,9 @@ export function Connect() {
         <button
           type="button"
           onClick={handleLaunch}
-          className="inline-flex items-center gap-2 rounded-lg bg-rhine-amber px-6 py-2.5 text-sm font-semibold text-obsidian-950 transition hover:bg-rhine-gold"
+          className="inline-flex items-center gap-2 rounded-xl bg-brand-600 px-6 py-2.5 text-sm font-semibold text-white shadow-hero transition hover:bg-brand-700"
         >
-          <Play className="h-4 w-4" />
+          <Play className="h-4 w-4 fill-white" strokeWidth={1.75} />
           立即启动串流
         </button>
       </div>

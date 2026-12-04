@@ -8,11 +8,13 @@
   #root {
     height: 100%;
     overflow: hidden;
+    background-color: #f4f6f9;
+    color: #1a2233;
   }
 
   * {
     scrollbar-width: thin;
-    scrollbar-color: #263044 #0e1117;
+    scrollbar-color: #d2dbe7 transparent;
   }
 
   *::-webkit-scrollbar {
@@ -21,19 +23,36 @@
   }
 
   *::-webkit-scrollbar-track {
-    background: #0e1117;
+    background: transparent;
   }
 
   *::-webkit-scrollbar-thumb {
-    background-color: #263044;
+    background-color: #d2dbe7;
     border-radius: 9999px;
   }
 
   *::-webkit-scrollbar-thumb:hover {
-    background-color: #37445f;
+    background-color: #b4c2d4;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible {
+    outline: 2px solid #2563eb;
+    outline-offset: 1px;
   }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

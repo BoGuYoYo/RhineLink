@@ -8,7 +8,7 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { api, type SunshinePairedClient } from "@/api/tauri";
+import { api, isTauriRuntime, type SunshinePairedClient } from "@/api/tauri";
 import { useAppStore } from "@/stores/appStore";
 
 export function HostSettings() {
@@ -18,6 +18,7 @@ export function HostSettings() {
     refreshHostInfo,
     toggleHost,
     saveConfig,
+    applyConfig,
     pushToast,
   } = useAppStore();
 
@@ -25,14 +26,18 @@ export function HostSettings() {
   const [selectedOutput, setSelectedOutput] = useState("");
   const [allowLan, setAllowLan] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [sunshineClients, setSunshineClients] = useState<SunshinePairedClient[]>([]);
+  const [sunshineClients, setSunshineClients] = useState<
+    SunshinePairedClient[]
+  >([]);
 
   useEffect(() => {
     refreshHostInfo();
-    api
-      .listLocalSunshineClients()
-      .then(setSunshineClients)
-      .catch(() => {});
+    if (isTauriRuntime()) {
+      api
+        .listLocalSunshineClients()
+        .then(setSunshineClients)
+        .catch(() => {});
+    }
   }, []);
 
   useEffect(() => {
@@ -75,17 +80,34 @@ export function HostSettings() {
   };
 
   const handleRevokeClient = async (keyId: string) => {
-    await api.revokeTrustedClient(keyId);
-    const updated = await api.getConfig();
-    await saveConfig(updated);
+    try {
+      await api.revokeTrustedClient(keyId);
+      const updated = await api.getConfig();
+      applyConfig(updated);
+      pushToast("info", "已撤销该设备的互信权限");
+    } catch (err) {
+      pushToast("error", `撤销互信失败: ${String(err)}`);
+    }
+  };
+
+  const handleUnpairSunshine = async (uuid: string) => {
+    try {
+      await api.unpairSunshineClient(uuid);
+      setSunshineClients((prev) => prev.filter((x) => x.uuid !== uuid));
+      pushToast("info", "已解除该 Moonlight 配对");
+    } catch (err) {
+      pushToast("error", `解除配对失败: ${String(err)}`);
+    }
   };
 
   return (
-    <div className="space-y-6">
+    <div className="mx-auto max-w-5xl space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold text-slate-100">被控端 Host 设置</h1>
-          <p className="mt-1 text-xs text-slate-400">
+          <h1 className="text-[20px] font-bold tracking-tight text-ink-900">
+            被控端 Host 设置
+          </h1>
+          <p className="mt-0.5 text-xs text-ink-500">
             管理本机控制通道 Agent (:47100)、Sunshine 编码显卡锁定、虚拟显示器与互信设备
           </p>
         </div>
@@ -93,30 +115,31 @@ export function HostSettings() {
         <button
           type="button"
           onClick={() => toggleHost(!(hostInfo?.agent_running ?? false))}
-          className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
+          className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition ${
             hostInfo?.agent_running
-              ? "border border-rhine-rose/40 bg-rhine-rose/10 text-rhine-rose hover:bg-rhine-rose/20"
-              : "bg-rhine-emerald text-obsidian-950 hover:bg-emerald-300"
+              ? "border border-rose-200 bg-rose-50 text-rose-600 hover:bg-rose-100"
+              : "bg-brand-600 text-white hover:bg-brand-700"
           }`}
         >
-          <Power className="h-3.5 w-3.5" />
+          <Power className="h-3.5 w-3.5" strokeWidth={1.75} />
           {hostInfo?.agent_running ? "停止 Host Agent" : "启动 Host Agent"}
         </button>
       </div>
 
       {/* Status Cards */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-        <div className="rounded-xl border border-obsidian-700 bg-obsidian-900 p-4">
-          <div className="text-xs text-slate-400">控制通道监听</div>
-          <div className="mt-1.5 font-mono text-sm font-semibold text-rhine-cyan">
+        <div className="rounded-2xl border border-chrome-200 bg-chrome-50/70 p-4">
+          <div className="text-xs font-medium text-ink-500">控制通道监听</div>
+          <div className="mt-1.5 font-mono text-sm font-semibold text-brand-600">
             {hostInfo?.agent_address ?? "未运行"}
           </div>
-          <div className="mt-1 font-mono text-[11px] text-slate-500">
+          <div className="mt-1 font-mono text-[11px] text-ink-400">
             KeyID: {hostInfo?.key_id ?? "-"}
           </div>
         </div>
-        <div className="rounded-xl border border-obsidian-700 bg-obsidian-900 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
+
+        <div className="rounded-2xl border border-chrome-200 bg-chrome-50/70 p-4">
+          <div className="flex items-center justify-between text-xs font-medium text-ink-500">
             <span>Sunshine 运行状态</span>
             <button
               type="button"
@@ -136,64 +159,67 @@ export function HostSettings() {
                   pushToast("error", String(err));
                 }
               }}
-              className="text-[11px] text-rhine-cyan hover:underline"
+              className="text-[11px] font-medium text-brand-600 hover:text-brand-700"
             >
               {hostInfo?.sunshine_service.running
                 ? "停止便携进程"
-                : "用户态启动便携版"}
+                : "启动便携版"}
             </button>
           </div>
-          <div className="mt-1.5 text-sm font-semibold text-slate-100">
+          <div className="mt-1.5 text-sm font-semibold text-ink-900">
             {hostInfo?.sunshine_service.state_text ?? "检测中"}
           </div>
-          <div className="mt-1 text-[11px] text-slate-500">
+          <div className="mt-1 text-[11px] text-ink-500">
             API 凭据：
             {hostInfo?.sunshine_creds_configured
               ? "已存入 Windows 凭据管理器"
               : "尚未初始化"}
           </div>
         </div>
-        <div className="rounded-xl border border-obsidian-700 bg-obsidian-900 p-4">
-          <div className="text-xs text-slate-400">物理主网卡 MAC (用于 WOL)</div>
-          <div className="mt-1.5 font-mono text-sm font-semibold text-rhine-gold">
+
+        <div className="rounded-2xl border border-chrome-200 bg-chrome-50/70 p-4">
+          <div className="text-xs font-medium text-ink-500">
+            物理主网卡 MAC (用于 WOL)
+          </div>
+          <div className="mt-1.5 font-mono text-sm font-semibold text-ink-900">
             {hostInfo?.primary_mac ?? "未检测到"}
           </div>
-          <div className="mt-1 text-[11px] text-slate-500">
-            客户端连接时自动上报以便远程唤醒
+          <div className="mt-1 text-[11px] text-ink-500">
+            互信客户端连接时自动同步以便远程唤醒
           </div>
         </div>
       </div>
 
       {/* GPU & Display Binding */}
-      <div className="rounded-xl border border-obsidian-700 bg-obsidian-900 p-5">
+      <div className="rounded-2xl border border-chrome-200 bg-white p-5 shadow-card">
         <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-            <Cpu className="h-4 w-4 text-rhine-amber" />
+          <div className="flex items-center gap-2 text-sm font-semibold text-ink-900">
+            <Cpu className="h-4 w-4 text-brand-600" strokeWidth={1.75} />
             Sunshine 硬件编码与显卡锁定
           </div>
           <button
             type="button"
             onClick={() => refreshHostInfo()}
-            className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-slate-100"
+            className="inline-flex items-center gap-1 text-xs font-medium text-brand-600 hover:text-brand-700"
           >
-            <RefreshCw className="h-3 w-3" />
+            <RefreshCw className="h-3 w-3" strokeWidth={1.75} />
             重新枚举硬件
           </button>
         </div>
 
-        <p className="mt-1 text-xs text-slate-400">
-          若机器安装了 Parsec / MuMu / GameViewer 虚拟显卡，务必显式锁定物理独立显卡，防止 Sunshine 抓错适配器黑屏。
+        <p className="mt-1 text-xs text-ink-500">
+          若机器安装了 Parsec / MuMu / GameViewer 虚拟显卡，建议显式锁定物理独立显卡，防止 Sunshine 抓错适配器黑屏。
         </p>
 
         <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
           <div>
-            <label className="mb-1 block text-xs text-slate-400">
+            <label className="mb-1 block text-xs font-medium text-ink-700">
               编码适配器 (adapter_name)
             </label>
             <select
               value={selectedGpu}
               onChange={(e) => setSelectedGpu(e.target.value)}
-              className="w-full rounded-lg border border-obsidian-600 bg-obsidian-950 px-3 py-2 text-xs text-slate-100"
+              className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 text-xs text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
             >
               {(hostInfo?.gpus ?? []).map((g) => (
                 <option key={g.name} value={g.name}>
@@ -207,13 +233,13 @@ export function HostSettings() {
           </div>
 
           <div>
-            <label className="mb-1 block text-xs text-slate-400">
+            <label className="mb-1 block text-xs font-medium text-ink-700">
               默认串流显示器 (output_name)
             </label>
             <select
               value={selectedOutput}
               onChange={(e) => setSelectedOutput(e.target.value)}
-              className="w-full rounded-lg border border-obsidian-600 bg-obsidian-950 px-3 py-2 text-xs text-slate-100"
+              className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 text-xs text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
             >
               <option value="">自动主显示器</option>
               {(hostInfo?.displays ?? []).map((d) => (
@@ -227,7 +253,7 @@ export function HostSettings() {
           </div>
 
           <div>
-            <label className="mb-1 block text-xs text-slate-400">
+            <label className="mb-1 block text-xs font-medium text-ink-700">
               无头模式虚拟屏方案 (RL·Headless)
             </label>
             <select
@@ -240,7 +266,7 @@ export function HostSettings() {
                   });
                 }
               }}
-              className="w-full rounded-lg border border-obsidian-600 bg-obsidian-950 px-3 py-2 text-xs text-slate-100"
+              className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 text-xs text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
             >
               <option value="parsec">复用 Parsec Virtual Display Adapter</option>
               <option value="vdd">Virtual Display Driver (VDD)</option>
@@ -249,16 +275,16 @@ export function HostSettings() {
           </div>
 
           <div className="flex flex-col justify-end gap-2">
-            <label className="flex items-center gap-2 text-xs text-slate-300">
+            <label className="flex items-center gap-2 text-xs text-ink-700">
               <input
                 type="checkbox"
                 checked={allowLan}
                 onChange={(e) => setAllowLan(e.target.checked)}
-                className="accent-rhine-amber"
+                className="accent-brand-600"
               />
               防火墙除 Tailscale 100.64.0.0/10 外同时放行同局域网 (LocalSubnet)
             </label>
-            <label className="flex items-center gap-2 text-xs text-slate-300">
+            <label className="flex items-center gap-2 text-xs text-ink-700">
               <input
                 type="checkbox"
                 checked={!(config?.host.expose_device_fingerprint ?? false)}
@@ -273,30 +299,30 @@ export function HostSettings() {
                     });
                   }
                 }}
-                className="accent-rhine-amber"
+                className="accent-brand-600"
               />
               对未互信设备隐藏 GPU / MAC / Sunshine 状态（多人 Tailnet 推荐）
             </label>
           </div>
         </div>
 
-        <div className="mt-5 flex flex-wrap gap-3 border-t border-obsidian-800 pt-4">
+        <div className="mt-5 flex flex-wrap gap-3 border-t border-chrome-200 pt-4">
           <button
             type="button"
             disabled={busy}
             onClick={handleInitSunshine}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-rhine-amber px-4 py-2 text-xs font-semibold text-obsidian-950 hover:bg-rhine-gold disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-brand-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-brand-700 disabled:opacity-50"
           >
-            <Sparkles className="h-3.5 w-3.5" />
+            <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} />
             {busy ? "执行中..." : "一键初始化 Sunshine + 锁定显卡 + 防火墙"}
           </button>
           <button
             type="button"
             disabled={busy}
             onClick={handleSyncApps}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-rhine-cyan/40 bg-rhine-cyan/10 px-4 py-2 text-xs font-medium text-rhine-cyan hover:bg-rhine-cyan/20 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-chrome-300 bg-white px-4 py-2 text-xs font-medium text-ink-700 transition hover:border-brand-500 hover:text-brand-600 disabled:opacity-50"
           >
-            <Monitor className="h-3.5 w-3.5" />
+            <Monitor className="h-3.5 w-3.5" strokeWidth={1.75} />
             同步 RL·Desktop / RL·Game / RL·Headless / RL·Steam
           </button>
         </div>
@@ -304,13 +330,13 @@ export function HostSettings() {
 
       {/* Trusted Clients & Sunshine Paired Clients */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <div className="rounded-xl border border-obsidian-700 bg-obsidian-900 p-5">
-          <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-100">
-            <Shield className="h-4 w-4 text-rhine-emerald" />
+        <div className="rounded-2xl border border-chrome-200 bg-white p-5 shadow-card">
+          <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-ink-900">
+            <Shield className="h-4 w-4 text-emerald-600" strokeWidth={1.75} />
             已互信的 RhineLink 控制端 (Ed25519)
           </div>
           {(config?.trusted_clients ?? []).length === 0 ? (
-            <div className="text-xs text-slate-500">
+            <div className="text-xs text-ink-400">
               暂无已互信客户端。客户端发起互信时，本机会弹出 6 位安全核对码。
             </div>
           ) : (
@@ -318,21 +344,21 @@ export function HostSettings() {
               {config?.trusted_clients.map((c) => (
                 <div
                   key={c.key_id}
-                  className="flex items-center justify-between rounded-lg border border-obsidian-800 bg-obsidian-950 px-3.5 py-2.5 text-xs"
+                  className="flex items-center justify-between rounded-xl border border-chrome-200 bg-chrome-50 px-3.5 py-2.5 text-xs"
                 >
                   <div>
-                    <div className="font-medium text-slate-100">{c.name}</div>
-                    <div className="font-mono text-[11px] text-slate-500">
+                    <div className="font-medium text-ink-900">{c.name}</div>
+                    <div className="font-mono text-[11px] text-ink-500">
                       {c.key_id}
                     </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => handleRevokeClient(c.key_id)}
-                    className="rounded p-1.5 text-slate-400 hover:bg-rhine-rose/10 hover:text-rhine-rose"
+                    className="rounded-lg p-1.5 text-ink-400 transition hover:bg-rose-50 hover:text-rose-600"
                     title="撤销信任"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                   </button>
                 </div>
               ))}
@@ -340,13 +366,13 @@ export function HostSettings() {
           )}
         </div>
 
-        <div className="rounded-xl border border-obsidian-700 bg-obsidian-900 p-5">
-          <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-100">
-            <Monitor className="h-4 w-4 text-rhine-cyan" />
+        <div className="rounded-2xl border border-chrome-200 bg-white p-5 shadow-card">
+          <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-ink-900">
+            <Monitor className="h-4 w-4 text-brand-600" strokeWidth={1.75} />
             Sunshine 已配对 Moonlight 客户端
           </div>
           {sunshineClients.length === 0 ? (
-            <div className="text-xs text-slate-500">
+            <div className="text-xs text-ink-400">
               暂无已配对列表（请先完成 Sunshine 初始化并启动服务）。
             </div>
           ) : (
@@ -354,26 +380,20 @@ export function HostSettings() {
               {sunshineClients.map((c) => (
                 <div
                   key={c.uuid}
-                  className="flex items-center justify-between rounded-lg border border-obsidian-800 bg-obsidian-950 px-3.5 py-2.5 text-xs"
+                  className="flex items-center justify-between rounded-xl border border-chrome-200 bg-chrome-50 px-3.5 py-2.5 text-xs"
                 >
                   <div>
-                    <div className="font-medium text-slate-100">
+                    <div className="font-medium text-ink-900">
                       {c.name || "Moonlight Client"}
                     </div>
-                    <div className="font-mono text-[11px] text-slate-500">
+                    <div className="font-mono text-[11px] text-ink-500">
                       {c.uuid}
                     </div>
                   </div>
                   <button
                     type="button"
-                    onClick={async () => {
-                      await api.unpairSunshineClient(c.uuid);
-                      setSunshineClients((prev) =>
-                        prev.filter((x) => x.uuid !== c.uuid)
-                      );
-                      pushToast("info", "已解除该 Moonlight 配对");
-                    }}
-                    className="text-xs text-rhine-rose hover:underline"
+                    onClick={() => handleUnpairSunshine(c.uuid)}
+                    className="text-xs font-medium text-rose-600 hover:underline"
                   >
                     解除配对
                   </button>

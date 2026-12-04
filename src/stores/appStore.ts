@@ -35,16 +35,20 @@ interface AppStore {
   pendingTrusts: PendingTrustRequest[];
   toasts: ToastItem[];
   showWizard: boolean;
+  selectedDeviceIp: string | null;
+  devicesViewMode: "detail" | "all";
 
   pushToast: (level: ToastItem["level"], text: string) => void;
   dismissToast: (id: string) => void;
   setShowWizard: (show: boolean) => void;
+  selectDevice: (ip: string) => void;
+  setDevicesViewMode: (mode: "detail" | "all") => void;
 
   bootstrap: () => Promise<void>;
   refreshDevices: () => Promise<void>;
   refreshHostInfo: () => Promise<void>;
   refreshTools: () => Promise<void>;
-  saveConfig: (cfg: AppConfig) => Promise<void>;
+  saveConfig: (cfg: AppConfig) => Promise<boolean>;
   toggleHost: (enabled: boolean) => Promise<void>;
   connect: (params: {
     hostIp: string;
@@ -54,12 +58,13 @@ interface AppStore {
     autoPair?: boolean;
   }) => Promise<boolean>;
   disconnect: (quitRemote?: boolean) => Promise<void>;
-  saveProfile: (profile: Profile) => Promise<void>;
-  deleteProfile: (profileId: string) => Promise<void>;
+  saveProfile: (profile: Profile) => Promise<boolean>;
+  deleteProfile: (profileId: string) => Promise<boolean>;
   respondTrust: (requestId: string, approve: boolean) => Promise<void>;
   runDiagnostics: (targetIp?: string) => Promise<DiagnosticsReport | null>;
 
   // 事件推送更新器
+  applyConfig: (cfg: AppConfig) => void;
   applyTailscaleSnapshot: (snap: TailscaleSnapshot) => void;
   applySessionSnapshot: (snap: SessionSnapshot) => void;
   upsertTransferProgress: (p: TransferProgress) => void;
@@ -80,6 +85,301 @@ const DEFAULT_SESSION: SessionSnapshot = {
   last_error: null,
 };
 
+function createDevPreviewState(): Partial<AppStore> | null {
+  if (!import.meta.env.DEV || typeof window === "undefined") return null;
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("preview") !== "demo") return null;
+
+  const demoConfig: AppConfig = {
+    version: 1,
+    role: ["host", "client"],
+    autostart: true,
+    language: "zh-CN",
+    log_level: "info",
+    hotkey: "Ctrl+Alt+Shift+R",
+    onboarding_completed: true,
+    github_mirror: "",
+    paths: {
+      tailscale: "C:\\Program Files\\Tailscale\\tailscale.exe",
+      sunshine: "C:\\Users\\Demo\\AppData\\Local\\RhineLink\\bundled-runtime\\sunshine\\sunshine.exe",
+      moonlight: "C:\\Users\\Demo\\AppData\\Local\\RhineLink\\bundled-runtime\\moonlight\\Moonlight.exe",
+    },
+    host: {
+      enabled: true,
+      agent_port: 47100,
+      adapter_name: "NVIDIA GeForce RTX 4070",
+      output_name: "\\\\.\\DISPLAY1",
+      virtual_display: "parsec",
+      download_dir: "%USERPROFILE%\\Downloads\\RhineLink",
+      allowed_download_roots: ["%USERPROFILE%\\Downloads\\RhineLink"],
+      sunshine_user: "rhinelink",
+      expose_device_fingerprint: false,
+    },
+    client: {
+      default_profile: "office",
+      clipboard_sync: "both",
+      show_session_overlay: true,
+    },
+    devices: [
+      {
+        name: "702-25",
+        ts_ip: "100.99.15.25",
+        mac: "AA:BB:CC:DD:EE:25",
+        wol_relay: "",
+        last_profile: "office",
+        last_connected_at: "2026-12-05T02:00:00Z",
+      },
+    ],
+    profile: [
+      {
+        id: "office",
+        name: "办公清晰",
+        description: "原生分辨率 + YUV 4:4:4 锐利文字 + 绝对鼠标指针",
+        builtin: true,
+        resolution: "native",
+        fps: 60,
+        bitrate_kbps: 20000,
+        codec: "HEVC",
+        yuv444: true,
+        vsync: true,
+        frame_pacing: true,
+        absolute_mouse: true,
+        display_mode: "borderless",
+        capture_system_keys: "fullscreen",
+        audio_config: "stereo",
+        multi_controller: false,
+        background_gamepad: false,
+        performance_overlay: false,
+        quit_after: false,
+        keep_awake: true,
+        host_app: "RL·Desktop",
+        host_actions: ["keep_awake"],
+      },
+      {
+        id: "game",
+        name: "游戏高刷",
+        description: "1080p 120fps 低延迟 + 关闭 V-Sync + 手柄直通",
+        builtin: true,
+        resolution: "1920x1080",
+        fps: 120,
+        bitrate_kbps: 80000,
+        codec: "HEVC",
+        yuv444: false,
+        vsync: false,
+        frame_pacing: false,
+        absolute_mouse: false,
+        display_mode: "fullscreen",
+        capture_system_keys: "fullscreen",
+        audio_config: "stereo",
+        multi_controller: true,
+        background_gamepad: true,
+        performance_overlay: false,
+        quit_after: false,
+        keep_awake: true,
+        host_app: "RL·Game",
+        host_actions: ["keep_awake", "high_perf_power"],
+      },
+      {
+        id: "weak",
+        name: "弱网流畅",
+        description: "720p 60fps 6Mbps 适合中继或移动网络",
+        builtin: true,
+        resolution: "1280x720",
+        fps: 60,
+        bitrate_kbps: 6000,
+        codec: "HEVC",
+        yuv444: false,
+        vsync: true,
+        frame_pacing: true,
+        absolute_mouse: true,
+        display_mode: "windowed",
+        capture_system_keys: "never",
+        audio_config: "stereo",
+        multi_controller: false,
+        background_gamepad: false,
+        performance_overlay: false,
+        quit_after: false,
+        keep_awake: true,
+        host_app: "RL·Desktop",
+        host_actions: ["keep_awake"],
+      },
+    ],
+    trusted_clients: [
+      {
+        key_id: "a1b2c3d4e5f60708",
+        name: "HUAWEIMATEBOOK",
+        public_key_b64: "demo-key",
+        added_at: "2026-12-04T12:00:00Z",
+      },
+    ],
+  };
+
+  const demoTailscale: TailscaleSnapshot = {
+    version: "1.106.4-demo",
+    backend_state: "Running",
+    logged_in: true,
+    self_node: {
+      id: "self-1",
+      hostname: "WORKSTATION",
+      dns_name: "workstation.tailnet.ts.net",
+      ip4: "100.99.15.12",
+      os: "windows",
+      online: true,
+      is_self: true,
+      last_seen: null,
+      link: { kind: "direct", endpoint: "local" },
+      latency_ms: 1,
+      rhinelink: null,
+    },
+    peers: [
+      {
+        id: "p1",
+        hostname: "702-25",
+        dns_name: "702-25.tailnet.ts.net",
+        ip4: "100.99.15.25",
+        os: "windows",
+        online: true,
+        is_self: false,
+        last_seen: null,
+        link: { kind: "direct", endpoint: "192.168.1.25:41641" },
+        latency_ms: 8,
+        rhinelink: {
+          hostname: "702-25",
+          version: "0.1.0",
+          sunshine_ready: true,
+          paired_with_client: true,
+          trusted: true,
+          capabilities: ["sunshine-pin", "displays", "clipboard", "files", "power"],
+          mac_address: "AA:BB:CC:DD:EE:25",
+          gpu_name: "NVIDIA GeForce RTX 4070",
+        },
+      },
+      {
+        id: "p2",
+        hostname: "HUAWEIMATEBOOK",
+        dns_name: "huaweimatebook.tailnet.ts.net",
+        ip4: "100.99.15.38",
+        os: "windows",
+        online: true,
+        is_self: false,
+        last_seen: null,
+        link: { kind: "relay", region: "hkg" },
+        latency_ms: 54,
+        rhinelink: {
+          hostname: "HUAWEIMATEBOOK",
+          version: "0.1.0",
+          sunshine_ready: false,
+          paired_with_client: false,
+          trusted: false,
+          capabilities: ["trust"],
+          mac_address: null,
+          gpu_name: null,
+        },
+      },
+      {
+        id: "p3",
+        hostname: "S-44",
+        dns_name: "s-44.tailnet.ts.net",
+        ip4: "100.99.15.44",
+        os: "windows",
+        online: false,
+        is_self: false,
+        last_seen: "2026-12-04T20:10:00Z",
+        link: { kind: "unknown" },
+        latency_ms: null,
+        rhinelink: null,
+      },
+    ],
+  };
+
+  const demoHostInfo: HostRuntimeInfo = {
+    agent_running: true,
+    agent_address: "100.99.15.12:47100",
+    key_id: "9f8e7d6c5b4a3210",
+    public_key_b64: "demo-host-pub",
+    sunshine_service: {
+      installed: false,
+      running: true,
+      state_text: "便携托管运行中",
+    },
+    sunshine_creds_configured: true,
+    primary_mac: "10:20:30:40:50:60",
+    gpus: [
+      {
+        name: "NVIDIA GeForce RTX 4070",
+        dedicated_vram_mb: 12288,
+        is_virtual: false,
+        supports_nvenc: true,
+        supports_av1_encode: true,
+        recommended: true,
+      },
+    ],
+    displays: [
+      {
+        device_name: "\\\\.\\DISPLAY1",
+        adapter_name: "NVIDIA GeForce RTX 4070",
+        is_primary: true,
+        is_virtual: false,
+        width: 2560,
+        height: 1440,
+        refresh_hz: 144,
+        max_refresh_hz: 165,
+      },
+    ],
+    pending_trusts: [],
+  };
+
+  const demoTools: DetectedTools = {
+    tailscale: {
+      name: "Tailscale",
+      found: true,
+      managed: false,
+      path: "C:\\Program Files\\Tailscale\\tailscale.exe",
+      source: "default_path",
+      winget_id: "Tailscale.Tailscale",
+      download_url: "https://tailscale.com/download/windows",
+    },
+    sunshine: {
+      name: "Sunshine",
+      found: true,
+      managed: true,
+      path: demoConfig.paths.sunshine,
+      source: "bundled_runtime",
+      winget_id: "LizardByte.Sunshine",
+      download_url: "https://github.com/SunshineStream/Sunshine/releases",
+    },
+    moonlight: {
+      name: "Moonlight",
+      found: true,
+      managed: true,
+      path: demoConfig.paths.moonlight,
+      source: "bundled_runtime",
+      winget_id: "MoonlightGameStreamingProject.Moonlight",
+      download_url: "https://github.com/moonlight-stream/moonlight-qt/releases",
+    },
+  };
+
+  return {
+    initialized: true,
+    config: demoConfig,
+    tools: demoTools,
+    tailscale: demoTailscale,
+    hostInfo: demoHostInfo,
+    selectedDeviceIp: "100.99.15.25",
+    devicesViewMode: "detail",
+  };
+}
+
+function resolveSelectedIp(
+  current: string | null,
+  snap: TailscaleSnapshot | null
+): string | null {
+  const peers = snap?.peers ?? [];
+  if (peers.length === 0) return null;
+  if (current && peers.some((p) => p.ip4 === current)) return current;
+  return peers.find((p) => p.online)?.ip4 ?? peers[0].ip4;
+}
+
 export const useAppStore = create<AppStore>((set, get) => ({
   initialized: false,
   loadingDevices: false,
@@ -94,6 +394,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
   pendingTrusts: [],
   toasts: [],
   showWizard: false,
+  selectedDeviceIp: null,
+  devicesViewMode: "detail",
 
   pushToast: (level, text) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -108,9 +410,19 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   setShowWizard: (show) => set({ showWizard: show }),
 
+  selectDevice: (ip) =>
+    set({ selectedDeviceIp: ip, devicesViewMode: "detail" }),
+
+  setDevicesViewMode: (mode) => set({ devicesViewMode: mode }),
+
   bootstrap: async () => {
     if (!isTauriRuntime()) {
-      set({ initialized: true });
+      const demo = createDevPreviewState();
+      if (demo) {
+        set(demo);
+      } else {
+        set({ initialized: true });
+      }
       return;
     }
     try {
@@ -142,7 +454,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set({ loadingDevices: true });
     try {
       const snap = await api.refreshTailscaleDevices();
-      set({ tailscale: snap, loadingDevices: false });
+      set((s) => ({
+        tailscale: snap,
+        loadingDevices: false,
+        selectedDeviceIp: resolveSelectedIp(s.selectedDeviceIp, snap),
+      }));
     } catch (err) {
       set({ loadingDevices: false });
       get().pushToast("warn", `刷新 Tailscale 设备失败: ${String(err)}`);
@@ -155,20 +471,35 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const info = await api.getHostRuntimeInfo();
       set({ hostInfo: info, pendingTrusts: info.pending_trusts });
     } catch (err) {
-      get().pushToast("error", `读取 Host 状态失败: ${String(err)}`);
+      get().pushToast("error", `读取主机状态失败: ${String(err)}`);
     }
   },
 
   refreshTools: async () => {
     if (!isTauriRuntime()) return;
-    const tools = await api.detectTools();
-    set({ tools });
+    try {
+      const tools = await api.detectTools();
+      set({ tools });
+    } catch (err) {
+      get().pushToast("error", `探测运行环境失败: ${String(err)}`);
+    }
   },
 
   saveConfig: async (cfg) => {
-    const saved = await api.updateConfig(cfg);
-    set({ config: saved });
-    get().pushToast("success", "配置已保存");
+    try {
+      if (!isTauriRuntime()) {
+        set({ config: cfg });
+        get().pushToast("success", "配置已更新");
+        return true;
+      }
+      const saved = await api.updateConfig(cfg);
+      set({ config: saved });
+      get().pushToast("success", "配置已保存");
+      return true;
+    } catch (err) {
+      get().pushToast("error", `保存配置失败: ${String(err)}`);
+      return false;
+    }
   },
 
   toggleHost: async (enabled) => {
@@ -213,15 +544,39 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   saveProfile: async (profile) => {
-    const list = await api.saveProfile(profile);
-    set((s) => (s.config ? { config: { ...s.config, profile: list } } : s));
-    get().pushToast("success", `预设「${profile.name}」已保存`);
+    try {
+      if (!isTauriRuntime()) {
+        set((s) => {
+          if (!s.config) return s;
+          const exists = s.config.profile.some((p) => p.id === profile.id);
+          const nextList = exists
+            ? s.config.profile.map((p) => (p.id === profile.id ? profile : p))
+            : [...s.config.profile, profile];
+          return { config: { ...s.config, profile: nextList } };
+        });
+        get().pushToast("success", `预设「${profile.name}」已保存`);
+        return true;
+      }
+      const list = await api.saveProfile(profile);
+      set((s) => (s.config ? { config: { ...s.config, profile: list } } : s));
+      get().pushToast("success", `预设「${profile.name}」已保存`);
+      return true;
+    } catch (err) {
+      get().pushToast("error", `保存预设失败: ${String(err)}`);
+      return false;
+    }
   },
 
   deleteProfile: async (profileId) => {
-    const list = await api.deleteProfile(profileId);
-    set((s) => (s.config ? { config: { ...s.config, profile: list } } : s));
-    get().pushToast("info", "自定义预设已删除");
+    try {
+      const list = await api.deleteProfile(profileId);
+      set((s) => (s.config ? { config: { ...s.config, profile: list } } : s));
+      get().pushToast("info", "自定义预设已删除");
+      return true;
+    } catch (err) {
+      get().pushToast("error", `删除预设失败: ${String(err)}`);
+      return false;
+    }
   },
 
   respondTrust: async (requestId, approve) => {
@@ -249,13 +604,21 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
-  applyTailscaleSnapshot: (snap) => set({ tailscale: snap }),
+  applyConfig: (cfg) => set({ config: cfg }),
+
+  applyTailscaleSnapshot: (snap) =>
+    set((s) => ({
+      tailscale: snap,
+      selectedDeviceIp: resolveSelectedIp(s.selectedDeviceIp, snap),
+    })),
+
   applySessionSnapshot: (snap) => {
     set({ session: snap });
     if (snap.state === "idle" && snap.last_error) {
       get().pushToast("warn", snap.last_error);
     }
   },
+
   upsertTransferProgress: (p) =>
     set((s) => {
       const exists = s.transfers.some((x) => x.transfer_id === p.transfer_id);
@@ -268,10 +631,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
       return { transfers: [p, ...s.transfers].slice(0, 50) };
     }),
+
   applyRuntimeProgress: (p) =>
     set((s) => ({
       runtimeProgress: { ...s.runtimeProgress, [p.component]: p },
     })),
+
   pushPendingTrust: (req) =>
     set((s) => ({
       pendingTrusts: [

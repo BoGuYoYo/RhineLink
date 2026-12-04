@@ -145,6 +145,8 @@ export interface RuntimeComponentStatus {
   managed_installed: boolean;
   managed_version: string | null;
   managed_exe_path: string | null;
+  bundled_installed: boolean;
+  bundled_version: string | null;
   latest_version: string | null;
   latest_size_bytes: number | null;
   update_available: boolean;
@@ -281,6 +283,14 @@ export interface SunshinePairedClient {
   name: string;
 }
 
+export interface SunshineApp {
+  name: string;
+  output?: string | null;
+  cmd?: string | null;
+  detached?: string[];
+  index: number;
+}
+
 export interface TrustInitResponse {
   request_id: string;
   host_public_key_b64: string;
@@ -390,6 +400,8 @@ export const api = {
     invoke<boolean>("check_remote_trust", { hostIp }),
   getRemoteDisplays: (hostIp: string) =>
     invoke<DisplayInfo[]>("get_remote_displays", { hostIp }),
+  getRemoteApps: (hostIp: string) =>
+    invoke<SunshineApp[]>("get_remote_apps", { hostIp }),
   selectRemoteDisplay: (hostIp: string, outputName: string) =>
     invoke<void>("select_remote_display", { hostIp, outputName }),
   connectHost: (params: {

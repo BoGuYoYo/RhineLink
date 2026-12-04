@@ -8,16 +8,18 @@ export function TrustModal() {
   const req = pendingTrusts[0];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-md rounded-xl border border-rhine-amber/40 bg-obsidian-900 p-6 shadow-2xl">
-        <div className="flex items-start justify-between">
-          <div className="flex items-center gap-2.5">
-            <ShieldCheck className="h-6 w-6 text-rhine-amber" />
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink-900/35 p-4 backdrop-blur-[2px]">
+      <div className="w-full max-w-md rounded-2xl border border-chrome-200 bg-white p-6 shadow-popover">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-brand-50 text-brand-600">
+              <ShieldCheck className="h-5 w-5" strokeWidth={1.75} />
+            </div>
             <div>
-              <h3 className="text-base font-semibold text-slate-100">
+              <h3 className="text-base font-semibold text-ink-900">
                 新的控制端互信请求
               </h3>
-              <p className="text-xs text-slate-400">
+              <p className="mt-0.5 text-xs text-ink-500">
                 请核对双方屏幕显示的 6 位安全码一致后再批准
               </p>
             </div>
@@ -25,38 +27,41 @@ export function TrustModal() {
           <button
             type="button"
             onClick={() => respondTrust(req.request_id, false)}
-            className="text-slate-400 hover:text-slate-200"
+            className="rounded-lg p-1 text-ink-400 transition hover:bg-chrome-100 hover:text-ink-700"
+            aria-label="关闭互信弹窗"
           >
-            <X className="h-4 w-4" />
+            <X className="h-4 w-4" strokeWidth={1.75} />
           </button>
         </div>
 
-        <div className="mt-5 space-y-2 rounded-lg border border-obsidian-700 bg-obsidian-950 p-4 text-xs">
-          <div className="flex justify-between">
-            <span className="text-slate-400">客户端主机名</span>
-            <span className="font-medium text-slate-100">{req.client_name}</span>
+        <div className="mt-5 space-y-2.5 rounded-xl border border-chrome-200 bg-chrome-50 p-4 text-xs">
+          <div className="flex justify-between gap-3">
+            <span className="text-ink-500">客户端主机名</span>
+            <span className="font-semibold text-ink-900">{req.client_name}</span>
           </div>
-          <div className="flex justify-between">
-            <span className="text-slate-400">Tailscale 来源 IP</span>
-            <span className="font-mono text-rhine-cyan">{req.remote_ip}</span>
+          <div className="flex justify-between gap-3">
+            <span className="text-ink-500">Tailscale 来源 IP</span>
+            <span className="font-mono font-medium text-brand-600">
+              {req.remote_ip}
+            </span>
           </div>
-          <div className="flex justify-between">
-            <span className="text-slate-400">Ed25519 Key ID</span>
-            <span className="font-mono text-slate-300">{req.key_id}</span>
+          <div className="flex justify-between gap-3">
+            <span className="text-ink-500">Ed25519 Key ID</span>
+            <span className="font-mono text-ink-700">{req.key_id}</span>
           </div>
-          <div className="flex justify-between">
-            <span className="text-slate-400">请求编号 (5 分钟有效)</span>
-            <span className="font-mono text-[11px] text-slate-400">
-              {req.request_id.slice(0, 12)}…
+          <div className="flex justify-between gap-3">
+            <span className="text-ink-500">请求编号 (5 分钟有效)</span>
+            <span className="font-mono text-[11px] text-ink-500">
+              {req.request_id.slice(0, 12)}...
             </span>
           </div>
         </div>
 
-        <div className="mt-4 rounded-lg border border-rhine-amber/30 bg-rhine-amber/5 py-4 text-center">
-          <div className="text-[11px] uppercase tracking-widest text-rhine-gold/80">
+        <div className="mt-4 rounded-xl border border-brand-100 bg-brand-50/70 py-4 text-center">
+          <div className="text-[11px] font-medium uppercase tracking-widest text-brand-700">
             6 位安全核对码 (SAS)
           </div>
-          <div className="mt-1 font-mono text-3xl font-bold tracking-[0.35em] text-rhine-gold">
+          <div className="mt-1 font-mono text-3xl font-bold tracking-[0.35em] text-brand-600">
             {req.verification_code}
           </div>
         </div>
@@ -65,14 +70,14 @@ export function TrustModal() {
           <button
             type="button"
             onClick={() => respondTrust(req.request_id, false)}
-            className="rounded-lg border border-obsidian-600 bg-obsidian-800 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-obsidian-700"
+            className="rounded-xl border border-chrome-300 bg-white px-4 py-2 text-xs font-medium text-ink-700 transition hover:bg-chrome-100"
           >
             拒绝
           </button>
           <button
             type="button"
             onClick={() => respondTrust(req.request_id, true)}
-            className="rounded-lg bg-rhine-amber px-4 py-2 text-xs font-semibold text-obsidian-950 hover:bg-rhine-gold"
+            className="rounded-xl bg-brand-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-brand-700"
           >
             确认一致并信任该设备
           </button>

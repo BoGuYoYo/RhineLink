@@ -1,104 +1,325 @@
-import { NavLink } from "react-router-dom";
+import { useState } from "react";
+import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import {
   Activity,
+  ChevronDown,
+  ChevronUp,
   FolderSync,
+  LayoutGrid,
   Monitor,
   Server,
   Settings,
   Sliders,
-  Sparkles,
+  Wrench,
 } from "lucide-react";
 import { useAppStore } from "@/stores/appStore";
 
-const NAV_ITEMS = [
-  { to: "/", label: "设备总览", icon: Monitor },
-  { to: "/profiles", label: "场景预设", icon: Sliders },
-  { to: "/host", label: "被控端 Host", icon: Server },
-  { to: "/transfer", label: "文件传输", icon: FolderSync },
-  { to: "/diagnostics", label: "一键诊断", icon: Activity },
-  { to: "/settings", label: "系统设置", icon: Settings },
-];
+function WindowsDeviceIcon({ online }: { online: boolean }) {
+  return (
+    <span
+      className={`relative flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] ${
+        online ? "bg-brand-50 text-brand-500" : "bg-chrome-200 text-ink-400"
+      }`}
+    >
+      <svg
+        viewBox="0 0 16 16"
+        className="h-3.5 w-3.5 fill-current"
+        aria-hidden="true"
+      >
+        <rect x="2" y="2" width="5.2" height="5.2" rx="0.8" />
+        <rect x="8.8" y="2" width="5.2" height="5.2" rx="0.8" />
+        <rect x="2" y="8.8" width="5.2" height="5.2" rx="0.8" />
+        <rect x="8.8" y="8.8" width="5.2" height="5.2" rx="0.8" />
+      </svg>
+      <span
+        className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border-[1.5px] border-chrome-100 ${
+          online ? "bg-emerald-500" : "bg-ink-400/60"
+        }`}
+      />
+    </span>
+  );
+}
 
 export function Sidebar() {
-  const { tailscale, hostInfo, setShowWizard } = useAppStore();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const {
+    tailscale,
+    hostInfo,
+    selectedDeviceIp,
+    devicesViewMode,
+    selectDevice,
+    setDevicesViewMode,
+  } = useAppStore();
+
+  const [devicesOpen, setDevicesOpen] = useState(true);
+  const [toolsOpen, setToolsOpen] = useState(true);
+  const [hostOpen, setHostOpen] = useState(true);
+
+  const peers = tailscale?.peers ?? [];
   const selfNode = tailscale?.self_node;
+  const isDevicesRoute = location.pathname === "/";
+
+  const handleSelectPeer = (ip: string) => {
+    selectDevice(ip);
+    if (!isDevicesRoute) {
+      navigate("/");
+    }
+  };
+
+  const handleSelectAllDevices = () => {
+    setDevicesViewMode("all");
+    if (!isDevicesRoute) {
+      navigate("/");
+    }
+  };
 
   return (
-    <aside className="flex w-60 shrink-0 flex-col border-r border-obsidian-700/70 bg-obsidian-900/95">
-      {/* Brand header */}
-      <div className="flex items-center gap-3 border-b border-obsidian-700/60 px-5 py-4">
-        <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-rhine-cyan/40 bg-obsidian-950 shadow-inner">
-          <div className="h-4 w-4 rotate-45 border-2 border-rhine-amber bg-rhine-cyan/30" />
-        </div>
+    <aside className="flex w-[228px] shrink-0 select-none flex-col bg-chrome-100 text-ink-700">
+      <div className="flex-1 overflow-y-auto px-2.5 pb-4 pt-2">
+        {/* Section 1: 我的设备 (matches reference structure) */}
         <div>
-          <div className="text-sm font-semibold tracking-wide text-slate-100">
-            RHINELINK
-          </div>
-          <div className="text-[11px] text-slate-400">办公 · 游戏串流编排</div>
+          <button
+            type="button"
+            onClick={() => setDevicesOpen((v) => !v)}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium text-ink-900 transition hover:bg-chrome-200/70"
+          >
+            <span className="flex items-center gap-2">
+              <Monitor className="h-4 w-4 text-ink-700" strokeWidth={1.75} />
+              <span>我的设备</span>
+            </span>
+            {devicesOpen ? (
+              <ChevronUp className="h-3.5 w-3.5 text-ink-400" strokeWidth={1.75} />
+            ) : (
+              <ChevronDown
+                className="h-3.5 w-3.5 text-ink-400"
+                strokeWidth={1.75}
+              />
+            )}
+          </button>
+
+          {devicesOpen && (
+            <div className="mt-0.5 space-y-0.5">
+              {peers.length === 0 ? (
+                <div className="px-8 py-2 text-xs text-ink-400">
+                  暂无在线组网设备
+                </div>
+              ) : (
+                peers.map((peer) => {
+                  const active =
+                    isDevicesRoute &&
+                    devicesViewMode === "detail" &&
+                    selectedDeviceIp === peer.ip4;
+                  return (
+                    <button
+                      key={peer.id}
+                      type="button"
+                      onClick={() => handleSelectPeer(peer.ip4)}
+                      className={`group relative flex w-full items-center gap-2.5 rounded-lg py-2 pl-7 pr-3 text-left text-[13px] transition ${
+                        active
+                          ? "bg-[#E7ECF3] font-medium text-ink-900"
+                          : "text-ink-700 hover:bg-chrome-200/70 hover:text-ink-900"
+                      }`}
+                    >
+                      {active && (
+                        <span className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-brand-600" />
+                      )}
+                      <WindowsDeviceIcon online={peer.online} />
+                      <span className="min-w-0 flex-1 truncate">
+                        {peer.hostname}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+
+              <button
+                type="button"
+                onClick={handleSelectAllDevices}
+                className={`relative mt-1 flex w-full items-center gap-2.5 rounded-lg py-2 pl-7 pr-3 text-left text-[13px] transition ${
+                  isDevicesRoute && devicesViewMode === "all"
+                    ? "bg-[#E7ECF3] font-medium text-ink-900"
+                    : "text-ink-700 hover:bg-chrome-200/70 hover:text-ink-900"
+                }`}
+              >
+                {isDevicesRoute && devicesViewMode === "all" && (
+                  <span className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-brand-600" />
+                )}
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-brand-50 text-brand-600">
+                  <LayoutGrid className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </span>
+                <span>全部设备</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Section 2: 串流与工具 */}
+        <div className="mt-3">
+          <button
+            type="button"
+            onClick={() => setToolsOpen((v) => !v)}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium text-ink-900 transition hover:bg-chrome-200/70"
+          >
+            <span className="flex items-center gap-2">
+              <Wrench className="h-4 w-4 text-ink-700" strokeWidth={1.75} />
+              <span>串流与工具</span>
+            </span>
+            {toolsOpen ? (
+              <ChevronUp className="h-3.5 w-3.5 text-ink-400" strokeWidth={1.75} />
+            ) : (
+              <ChevronDown
+                className="h-3.5 w-3.5 text-ink-400"
+                strokeWidth={1.75}
+              />
+            )}
+          </button>
+
+          {toolsOpen && (
+            <div className="mt-0.5 space-y-0.5">
+              {[
+                { to: "/profiles", label: "场景预设", icon: Sliders },
+                { to: "/transfer", label: "文件传输", icon: FolderSync },
+                { to: "/diagnostics", label: "链路诊断", icon: Activity },
+              ].map(({ to, label, icon: Icon }) => (
+                <NavLink
+                  key={to}
+                  to={to}
+                  className={({ isActive }) =>
+                    `relative flex items-center gap-2.5 rounded-lg py-2 pl-7 pr-3 text-[13px] transition ${
+                      isActive
+                        ? "bg-[#E7ECF3] font-medium text-ink-900"
+                        : "text-ink-700 hover:bg-chrome-200/70 hover:text-ink-900"
+                    }`
+                  }
+                >
+                  {({ isActive }) => (
+                    <>
+                      {isActive && (
+                        <span className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-brand-600" />
+                      )}
+                      <span
+                        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] ${
+                          isActive
+                            ? "bg-brand-600 text-white"
+                            : "bg-brand-50 text-brand-600"
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      </span>
+                      <span>{label}</span>
+                    </>
+                  )}
+                </NavLink>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Section 3: 本机主机 */}
+        <div className="mt-3">
+          <button
+            type="button"
+            onClick={() => setHostOpen((v) => !v)}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium text-ink-900 transition hover:bg-chrome-200/70"
+          >
+            <span className="flex items-center gap-2">
+              <Server className="h-4 w-4 text-ink-700" strokeWidth={1.75} />
+              <span>本机主机</span>
+            </span>
+            {hostOpen ? (
+              <ChevronUp className="h-3.5 w-3.5 text-ink-400" strokeWidth={1.75} />
+            ) : (
+              <ChevronDown
+                className="h-3.5 w-3.5 text-ink-400"
+                strokeWidth={1.75}
+              />
+            )}
+          </button>
+
+          {hostOpen && (
+            <div className="mt-0.5 space-y-0.5">
+              <NavLink
+                to="/host"
+                className={({ isActive }) =>
+                  `relative flex items-center justify-between gap-2 rounded-lg py-2 pl-7 pr-3 text-[13px] transition ${
+                    isActive
+                      ? "bg-[#E7ECF3] font-medium text-ink-900"
+                      : "text-ink-700 hover:bg-chrome-200/70 hover:text-ink-900"
+                  }`
+                }
+              >
+                {({ isActive }) => (
+                  <>
+                    {isActive && (
+                      <span className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-brand-600" />
+                    )}
+                    <span className="flex items-center gap-2.5">
+                      <span
+                        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] ${
+                          isActive
+                            ? "bg-brand-600 text-white"
+                            : "bg-brand-50 text-brand-600"
+                        }`}
+                      >
+                        <Server className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      </span>
+                      <span>被控端 Host</span>
+                    </span>
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        hostInfo?.agent_running
+                          ? "bg-emerald-500"
+                          : "bg-chrome-400"
+                      }`}
+                      title={
+                        hostInfo?.agent_running
+                          ? "Host Agent 运行中"
+                          : "Host Agent 已停止"
+                      }
+                    />
+                  </>
+                )}
+              </NavLink>
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Navigation */}
-      <nav className="flex-1 space-y-1 px-3 py-4">
-        {NAV_ITEMS.map(({ to, label, icon: Icon }) => (
-          <NavLink
-            key={to}
-            to={to}
-            end={to === "/"}
-            className={({ isActive }) =>
-              `flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${
-                isActive
-                  ? "border border-rhine-amber/30 bg-rhine-amber/10 text-rhine-gold"
-                  : "border border-transparent text-slate-300 hover:bg-obsidian-800/80 hover:text-slate-100"
-              }`
-            }
-          >
-            <Icon className="h-4 w-4 shrink-0" />
-            <span>{label}</span>
-          </NavLink>
-        ))}
-      </nav>
-
-      {/* Live Telemetry Footer */}
-      <div className="space-y-2 border-t border-obsidian-700/60 p-3 text-xs">
-        <div className="rounded-lg border border-obsidian-700/70 bg-obsidian-950/80 p-3">
-          <div className="flex items-center justify-between text-[11px] text-slate-400">
-            <span>Tailscale 本机</span>
-            <span
-              className={`h-2 w-2 rounded-full ${
-                tailscale?.logged_in ? "bg-rhine-emerald" : "bg-rhine-rose"
-              }`}
-            />
-          </div>
-          <div className="mt-1 truncate font-mono text-xs text-slate-100">
-            {selfNode?.ip4 ?? "未连接"}
-          </div>
-          <div className="mt-0.5 truncate text-[11px] text-slate-400">
-            {selfNode?.hostname ?? "等待 Tailscale 启动"}
-          </div>
-
-          <div className="mt-2.5 flex items-center justify-between border-t border-obsidian-800 pt-2 text-[11px]">
-            <span className="text-slate-400">Host Agent</span>
-            <span
-              className={
-                hostInfo?.agent_running
-                  ? "font-mono text-rhine-cyan"
-                  : "text-slate-500"
-              }
-            >
-              {hostInfo?.agent_running ? ":47100 运行中" : "已停止"}
-            </span>
-          </div>
+      {/* Bottom pinned footer matching reference */}
+      <div className="border-t border-chrome-200/90 px-2.5 py-2.5">
+        <div className="mb-1.5 flex items-center justify-between px-2.5 text-[11px] text-ink-500">
+          <span className="truncate font-mono">
+            {selfNode?.ip4 ?? "Tailscale 未连接"}
+          </span>
+          <span
+            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+              tailscale?.logged_in ? "bg-emerald-500" : "bg-rose-400"
+            }`}
+            title={tailscale?.logged_in ? "Tailscale 已就绪" : "Tailscale 未登录"}
+          />
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowWizard(true)}
-          className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-obsidian-700 bg-obsidian-850 px-3 py-2 text-xs text-slate-300 transition hover:border-rhine-amber/40 hover:text-rhine-gold"
+        <NavLink
+          to="/settings"
+          className={({ isActive }) =>
+            `relative flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] transition ${
+              isActive
+                ? "bg-[#E7ECF3] font-medium text-ink-900"
+                : "text-ink-700 hover:bg-chrome-200/70 hover:text-ink-900"
+            }`
+          }
         >
-          <Sparkles className="h-3.5 w-3.5" />
-          环境引导向导
-        </button>
+          {({ isActive }) => (
+            <>
+              {isActive && (
+                <span className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-brand-600" />
+              )}
+              <Settings className="h-4 w-4 text-ink-700" strokeWidth={1.75} />
+              <span>设置</span>
+            </>
+          )}
+        </NavLink>
       </div>
     </aside>
   );
