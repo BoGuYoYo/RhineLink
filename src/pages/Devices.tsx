@@ -27,6 +27,7 @@ import {
 import {
   api,
   isTauriRuntime,
+  type ManualPairStatusEvent,
   type Profile,
   type SunshineApp,
   type TsPeer,
@@ -87,6 +88,16 @@ export function Devices() {
     hostIp: string;
     hostName: string;
     code: string;
+    pendingProfileId?: string;
+  } | null>(null);
+  const [pairWizard, setPairWizard] = useState<{
+    peer: TsPeer;
+    profileId: string;
+    reason: string;
+    kind: "trust_or_pair" | "host_unready" | "manual_only";
+    manualPin: string | null;
+    manualState: "idle" | "waiting" | "paired" | "failed";
+    manualMessage: string;
   } | null>(null);
   const [wolModal, setWolModal] = useState<{
     name: string;
@@ -175,17 +186,186 @@ export function Devices() {
     };
   }, [activePeer?.ip4, activePeer?.online, activePeer?.rhinelink?.trusted]);
 
+  // 等待互信弹窗打开时每 2 秒自动检查一次批准状态，宿主机点批准后自动关闭并继续连接
+  useEffect(() => {
+    if (!trustDialog || !isTauriRuntime()) return;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const ok = await api.checkRemoteTrust(trustDialog.hostIp);
+        if (ok && !cancelled) {
+          const targetIp = trustDialog.hostIp;
+          const targetName = trustDialog.hostName;
+          const retryProfile = trustDialog.pendingProfileId;
+          setTrustDialog(null);
+          pushToast("success", "互信已生效，正在刷新设备状态...");
+          await refreshDevices();
+          if (retryProfile) {
+            const okConn = await connect({
+              hostIp: targetIp,
+              hostName: targetName,
+              profileId: retryProfile,
+              autoPair: true,
+            });
+            if (!okConn) {
+              const err = useAppStore.getState().lastConnectError ?? "";
+              if (err.includes("NEED_PAIR_HOST_UNREADY:") || err.includes("NEED_MANUAL_PAIR:")) {
+                const peerMatch = (useAppStore.getState().tailscale?.peers ?? []).find(
+                  (p) => p.ip4 === targetIp
+                );
+                if (peerMatch) {
+                  setPairWizard({
+                    peer: peerMatch,
+                    profileId: retryProfile,
+                    reason: err
+                      .replace(/^(?:.*?)(NEED_PAIR_HOST_UNREADY|NEED_MANUAL_PAIR):/, "")
+                      .trim(),
+                    kind: err.includes("NEED_PAIR_HOST_UNREADY:")
+                      ? "host_unready"
+                      : "manual_only",
+                    manualPin: null,
+                    manualState: "idle",
+                    manualMessage: "",
+                  });
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore transient errors while polling
+      }
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [trustDialog?.hostIp, trustDialog?.pendingProfileId]);
+
+  // 监听后端手动 4 位 PIN 配对实时事件，配对完成瞬间自动关闭弹窗并拉起串流
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const unlistenP = api.onEvent<ManualPairStatusEvent>("pair://status", (ev) => {
+      setPairWizard((prev) => {
+        if (!prev || prev.peer.ip4 !== ev.host_ip) return prev;
+        if (ev.state === "paired") {
+          const targetPeer = prev.peer;
+          const targetProfile = prev.profileId;
+          pushToast("success", `${targetPeer.hostname} 配对成功，正在自动连接...`);
+          window.setTimeout(() => {
+            connect({
+              hostIp: targetPeer.ip4,
+              hostName: targetPeer.hostname,
+              profileId: targetProfile,
+              autoPair: true,
+            });
+          }, 300);
+          return null;
+        }
+        return {
+          ...prev,
+          manualPin: ev.pin || prev.manualPin,
+          manualState:
+            ev.state === "waiting"
+              ? "waiting"
+              : ev.state === "failed"
+              ? "failed"
+              : "idle",
+          manualMessage: ev.message,
+        };
+      });
+    });
+    return () => {
+      unlistenP.then((fn) => fn()).catch(() => {});
+    };
+  }, []);
+
+  const openPairWizardFromError = (
+    peer: TsPeer,
+    profileId: string,
+    rawErr: string
+  ) => {
+    const cleanReason = rawErr
+      .replace(/^(?:.*?)(NEED_TRUST_OR_PAIR|NEED_PAIR_HOST_UNREADY|NEED_MANUAL_PAIR):/, "")
+      .trim();
+    const kind = rawErr.includes("NEED_TRUST_OR_PAIR:")
+      ? "trust_or_pair"
+      : rawErr.includes("NEED_PAIR_HOST_UNREADY:")
+      ? "host_unready"
+      : "manual_only";
+    setPairWizard({
+      peer,
+      profileId,
+      reason: cleanReason,
+      kind,
+      manualPin: null,
+      manualState: "idle",
+      manualMessage: "",
+    });
+  };
+
   const handleQuickConnect = async (peer: TsPeer, profileId: string) => {
     if (!peer.online) {
       pushToast("warn", `${peer.hostname} 当前离线，可先发送 WOL 唤醒`);
       return;
     }
-    await connect({
+    const ok = await connect({
       hostIp: peer.ip4,
       hostName: peer.hostname,
       profileId,
       autoPair: true,
     });
+    if (!ok) {
+      const err = useAppStore.getState().lastConnectError ?? "";
+      if (
+        err.includes("NEED_TRUST_OR_PAIR:") ||
+        err.includes("NEED_PAIR_HOST_UNREADY:") ||
+        err.includes("NEED_MANUAL_PAIR:")
+      ) {
+        openPairWizardFromError(peer, profileId, err);
+      }
+    }
+  };
+
+  const handleStartManualPinPair = async (peer: TsPeer, profileId: string) => {
+    try {
+      if (!isTauriRuntime()) {
+        setPairWizard({
+          peer,
+          profileId,
+          reason: "请使用下方 4 位 PIN 在被控端 Sunshine 网页后台完成一次性配对",
+          kind: "manual_only",
+          manualPin: "4829",
+          manualState: "waiting",
+          manualMessage: "请在被控端打开 https://localhost:47990/pin 输入 4829",
+        });
+        return;
+      }
+      const info = await api.startManualPair(peer.ip4);
+      if (!info.pin) {
+        // 已配对，后端已推送 paired 事件
+        setPairWizard(null);
+        return;
+      }
+      setPairWizard((prev) => ({
+        peer,
+        profileId,
+        reason: prev?.reason ?? "完成一次性 Moonlight 配对后即可直接串流",
+        kind: prev?.kind ?? "manual_only",
+        manualPin: info.pin,
+        manualState: "waiting",
+        manualMessage: `请在被控端打开 Sunshine 网页后台（https://localhost:47990/pin）输入 4 位 PIN 码：${info.pin}`,
+      }));
+    } catch (err) {
+      pushToast("error", `启动手动配对失败: ${String(err)}`);
+    }
+  };
+
+  const handleClosePairWizard = () => {
+    if (isTauriRuntime()) {
+      api.cancelManualPair().catch(() => {});
+    }
+    setPairWizard(null);
   };
 
   const handleLaunchRemoteApp = async (peer: TsPeer, appName: string) => {
@@ -198,13 +378,24 @@ export function Devices() {
       await handleQuickConnect(peer, existing.id);
       return;
     }
-    await connect({
+    const profileId = base?.id ?? "office";
+    const ok = await connect({
       hostIp: peer.ip4,
       hostName: peer.hostname,
-      profileId: base?.id ?? "office",
+      profileId,
       autoPair: true,
       overrides: { host_app: appName },
     });
+    if (!ok) {
+      const err = useAppStore.getState().lastConnectError ?? "";
+      if (
+        err.includes("NEED_TRUST_OR_PAIR:") ||
+        err.includes("NEED_PAIR_HOST_UNREADY:") ||
+        err.includes("NEED_MANUAL_PAIR:")
+      ) {
+        openPairWizardFromError(peer, profileId, err);
+      }
+    }
   };
 
   const handlePing = async (peer: TsPeer) => {
@@ -220,13 +411,15 @@ export function Devices() {
     }
   };
 
-  const handleRequestTrust = async (peer: TsPeer) => {
+  const handleRequestTrust = async (peer: TsPeer, pendingProfileId?: string) => {
     try {
       const resp = await api.requestRemoteTrust(peer.ip4);
+      setPairWizard(null);
       setTrustDialog({
         hostIp: peer.ip4,
         hostName: peer.hostname,
         code: resp.verification_code,
+        pendingProfileId,
       });
     } catch (err) {
       pushToast(
@@ -790,19 +983,43 @@ export function Devices() {
                       </div>
                     ) : peer.online ? (
                       <>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleQuickConnect(peer, defaultProfileId)
-                          }
-                          className="inline-flex items-center gap-2 rounded-xl bg-white px-6 py-2.5 text-sm font-semibold text-brand-600 shadow-hero transition hover:bg-brand-50 active:scale-[0.99]"
-                        >
-                          <Play
-                            className="h-4 w-4 fill-brand-600"
-                            strokeWidth={1.75}
-                          />
-                          开始远程控制
-                        </button>
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleQuickConnect(peer, defaultProfileId)
+                            }
+                            className="inline-flex items-center gap-2 rounded-xl bg-white px-6 py-2.5 text-sm font-semibold text-brand-600 shadow-hero transition hover:bg-brand-50 active:scale-[0.99]"
+                          >
+                            <Play
+                              className="h-4 w-4 fill-brand-600"
+                              strokeWidth={1.75}
+                            />
+                            开始远程控制
+                          </button>
+                          {agent && !agent.trusted && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleRequestTrust(peer, defaultProfileId)
+                              }
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-white/40 bg-white/15 px-4 py-2.5 text-xs font-semibold text-white backdrop-blur-sm transition hover:bg-white/25"
+                            >
+                              <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              互信配对（免 PIN）
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleStartManualPinPair(peer, defaultProfileId)
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-white/30 bg-ink-900/15 px-3.5 py-2.5 text-xs font-medium text-white/95 backdrop-blur-sm transition hover:bg-ink-900/25"
+                          >
+                            <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            PIN 配对
+                          </button>
+                        </div>
                         {defaultProfile && (
                           <span className="rounded-lg bg-ink-900/20 px-2.5 py-1 text-xs font-medium text-white backdrop-blur-sm">
                             默认预设：{defaultProfile.name} ·{" "}
@@ -1195,7 +1412,7 @@ export function Devices() {
               等待 {trustDialog.hostName} 确认互信
             </h3>
             <p className="mt-1 text-xs text-ink-500">
-              请在被控端弹窗核对下方 6 位安全码并点击批准
+              请在被控端弹窗核对下方 6 位安全码并点击批准（批准后自动继续连接）
             </p>
             <div className="my-5 rounded-xl border border-brand-100 bg-brand-50/70 py-4 font-mono text-3xl font-bold tracking-[0.35em] text-brand-600">
               {trustDialog.code}
@@ -1216,6 +1433,128 @@ export function Devices() {
                 关闭
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* One-Time Moonlight Pairing Guidance & Manual 4-Digit PIN Modal */}
+      {pairWizard && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink-900/35 p-4 backdrop-blur-[2px]">
+          <div className="w-full max-w-md rounded-2xl border border-chrome-200 bg-white p-6 shadow-popover">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold text-ink-900">
+                  首次连接需完成 Moonlight 配对 · {pairWizard.peer.hostname}
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-ink-500">
+                  {pairWizard.reason}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleClosePairWizard}
+                aria-label="关闭配对窗口"
+                className="rounded-lg p-1 text-ink-400 hover:bg-chrome-100 hover:text-ink-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {pairWizard.manualPin ? (
+              <div className="mt-4 rounded-2xl border border-brand-100 bg-brand-50/60 p-4 text-center">
+                <div className="text-xs font-medium text-ink-700">
+                  请在被控端浏览器打开{" "}
+                  <code className="rounded bg-white px-1.5 py-0.5 font-mono text-brand-700">
+                    https://localhost:47990/pin
+                  </code>{" "}
+                  并输入下方 4 位 PIN 码：
+                </div>
+                <div className="my-3.5 rounded-xl bg-white py-3.5 font-mono text-4xl font-bold tracking-[0.4em] text-brand-600 shadow-card">
+                  {pairWizard.manualPin}
+                </div>
+                <div className="text-[11px] text-ink-500">
+                  {pairWizard.manualState === "failed"
+                    ? pairWizard.manualMessage
+                    : "正在自动等待被控端确认 PIN，提交成功后将自动关闭窗口并开始串流..."}
+                </div>
+                <div className="mt-4 flex justify-center gap-2">
+                  {pairWizard.manualState === "failed" && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleStartManualPinPair(
+                          pairWizard.peer,
+                          pairWizard.profileId
+                        )
+                      }
+                      className="rounded-xl bg-brand-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-brand-700"
+                    >
+                      重新生成 PIN
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleClosePairWizard}
+                    className="rounded-xl border border-chrome-300 bg-white px-4 py-2 text-xs font-medium text-ink-700 transition hover:bg-chrome-100"
+                  >
+                    取消配对
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="mt-4 space-y-3">
+                {pairWizard.kind === "trust_or_pair" && (
+                  <div className="rounded-xl border border-brand-100 bg-brand-50/50 p-3.5">
+                    <div className="text-xs font-semibold text-ink-900">
+                      方式一：双机互信（推荐，后续免输 PIN 且解锁剪贴板与传文件）
+                    </div>
+                    <p className="mt-1 text-[11px] leading-relaxed text-ink-500">
+                      发起互信后在被控端弹窗点「批准」；若被控端已有 Sunshine，也可在被控端「被控端设置」绑定或初始化 Sunshine 凭据。
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleRequestTrust(pairWizard.peer, pairWizard.profileId)
+                      }
+                      className="mt-2.5 inline-flex items-center gap-1.5 rounded-xl bg-brand-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-brand-700"
+                    >
+                      <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      立即发起双机互信
+                    </button>
+                  </div>
+                )}
+
+                {pairWizard.kind === "host_unready" && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 text-[11px] leading-relaxed text-amber-900">
+                    双机互信已建立，但被控端 RhineLink 尚未保存 Sunshine 网页后台凭据。你可以在被控端的「被控端设置」里绑定已有 Sunshine 账号（不覆盖原密码）或一键初始化，也可以直接使用下方方式完成一次性 PIN 配对。
+                  </div>
+                )}
+
+                <div className="rounded-xl border border-chrome-200 bg-chrome-50/70 p-3.5">
+                  <div className="text-xs font-semibold text-ink-900">
+                    {pairWizard.kind === "trust_or_pair"
+                      ? "方式二：手动 4 位 PIN 配对（免改被控端 Sunshine 密码）"
+                      : "一键生成 4 位 PIN 配对（推荐，免改被控端 Sunshine 密码）"}
+                  </div>
+                  <p className="mt-1 text-[11px] leading-relaxed text-ink-500">
+                    在被控端 Sunshine 网页（https://localhost:47990/pin）输入下方生成的 4 位数字，配对成功后自动开始串流，以后连接无需再次配对。
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleStartManualPinPair(
+                        pairWizard.peer,
+                        pairWizard.profileId
+                      )
+                    }
+                    className="mt-2.5 inline-flex items-center gap-1.5 rounded-xl bg-ink-900 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-ink-700"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    生成 4 位 PIN 立即配对
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

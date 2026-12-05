@@ -362,22 +362,35 @@ async fn hello_authed_handler(
         .clone();
     let managed_running = state.managed_sunshine.is_running();
 
-    let (sunshine_ready, mac_address, gpu_name) = tokio::task::spawn_blocking(move || {
-        let svc_running = query_sunshine_service().running || managed_running;
-        let mac = get_primary_mac_address();
-        let gpu = if !adapter_name.is_empty() {
-            Some(adapter_name)
-        } else {
-            crate::display::detect_primary_gpu()
-        };
-        (svc_running, mac, gpu)
-    })
-    .await
-    .unwrap_or((managed_running, None, None));
+    let (sunshine_ready, has_sunshine_creds, mac_address, gpu_name) =
+        tokio::task::spawn_blocking(move || {
+            let svc_running = query_sunshine_service().running || managed_running;
+            let has_creds = load_sunshine_password().ok().flatten().is_some();
+            let mac = get_primary_mac_address();
+            let gpu = if !adapter_name.is_empty() {
+                Some(adapter_name)
+            } else {
+                crate::display::detect_primary_gpu()
+            };
+            (svc_running, has_creds, mac, gpu)
+        })
+        .await
+        .unwrap_or((managed_running, false, None, None));
 
     let hostname = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "RhineLink-Host".to_string());
+
+    let mut capabilities = vec![
+        "displays".to_string(),
+        "clipboard".to_string(),
+        "files".to_string(),
+        "power".to_string(),
+        "wol-relay".to_string(),
+    ];
+    if has_sunshine_creds {
+        capabilities.insert(0, "sunshine-pin".to_string());
+    }
 
     Json(AgentHelloInfo {
         hostname,
@@ -385,14 +398,7 @@ async fn hello_authed_handler(
         sunshine_ready,
         paired_with_client: true,
         trusted: true,
-        capabilities: vec![
-            "sunshine-pin".to_string(),
-            "displays".to_string(),
-            "clipboard".to_string(),
-            "files".to_string(),
-            "power".to_string(),
-            "wol-relay".to_string(),
-        ],
+        capabilities,
         mac_address,
         gpu_name,
     })

@@ -245,6 +245,33 @@ impl SunshineClient {
             .unwrap_or(false)
     }
 
+    /// 严格校验提供的 Sunshine 网页后台账号与密码是否正确（必须返回 2xx，401 视为密码错误）
+    pub async fn verify_credentials(&self) -> AppResult<()> {
+        let resp = self
+            .client
+            .get(format!("{}/api/config", self.base_url))
+            .basic_auth(&self.username, Some(&self.password))
+            .send()
+            .await
+            .map_err(|e| {
+                AppError::Sunshine(format!(
+                    "无法连接本机 Sunshine 网页服务 (https://127.0.0.1:47990)，请确认 Sunshine 正在运行: {e}"
+                ))
+            })?;
+        if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+            return Err(AppError::Auth(
+                "Sunshine 用户名或密码不正确，请核对后重试".to_string(),
+            ));
+        }
+        if !resp.status().is_success() {
+            return Err(AppError::Sunshine(format!(
+                "验证 Sunshine 凭据失败: HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+
     pub async fn get_config(&self) -> AppResult<HashMap<String, serde_json::Value>> {
         let resp = self
             .client

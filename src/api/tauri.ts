@@ -329,6 +329,25 @@ export interface SunshineInitSummary {
   synced_apps: string[];
 }
 
+export interface MoonlightPairStatusDto {
+  paired: boolean;
+  apps: string[];
+  error: string | null;
+}
+
+export interface ManualPairStartInfo {
+  host_ip: string;
+  pin: string;
+}
+
+export interface ManualPairStatusEvent {
+  state: "waiting" | "paired" | "failed" | "cancelled";
+  host_ip: string;
+  pin: string;
+  apps: string[];
+  message: string;
+}
+
 export interface SunshinePairedClient {
   uuid: string;
   name: string;
@@ -436,7 +455,17 @@ export const api = {
       outputName,
       allowLan,
     }),
+  bindSunshineCredentials: (username: string, password: string) =>
+    invoke<HostRuntimeInfo>("bind_sunshine_credentials_cmd", {
+      username,
+      password,
+    }),
   syncSunshineApps: () => invoke<string[]>("sync_sunshine_apps_cmd"),
+  checkMoonlightPaired: (hostIp: string) =>
+    invoke<MoonlightPairStatusDto>("check_moonlight_paired_cmd", { hostIp }),
+  startManualPair: (hostIp: string) =>
+    invoke<ManualPairStartInfo>("start_manual_pair_cmd", { hostIp }),
+  cancelManualPair: () => invoke<void>("cancel_manual_pair_cmd"),
   listLocalSunshineClients: () =>
     invoke<SunshinePairedClient[]>("list_local_sunshine_clients"),
   unpairSunshineClient: (uuid: string) =>

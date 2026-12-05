@@ -18,6 +18,9 @@ use crate::easytier::{
 };
 use crate::elevate::{run_or_elevate, ElevatedTask};
 use crate::error::{AppError, AppResult};
+use crate::moonlight::pair::{
+    query_moonlight_pair_state, ManualPairManager, ManualPairStartInfo, MoonlightPairCheck,
+};
 use crate::moonlight::session::{SessionManager, SessionSnapshot, SessionState};
 use crate::paths::{
     detect_all_tools, easytier_cli_for_core, normalize_path_for_cmp, sunshine_config_dir,
@@ -36,7 +39,7 @@ use crate::sunshine::installer::{
     has_windows_sunshine_service, initialize_sunshine_host, launch_winget_install,
     query_sunshine_service, validate_winget_id, SunshineInitSummary, SunshineServiceStatus,
 };
-use crate::sunshine::load_sunshine_password;
+use crate::sunshine::{load_sunshine_password, store_sunshine_password};
 use crate::tailscale::ping::{ping_peer, PingResult};
 use crate::tailscale::status::fetch_status;
 use crate::tailscale::{probe_agent, LinkKind, TailscaleSnapshot, TsPeer};
@@ -56,6 +59,7 @@ pub struct AppRuntimeState {
     pub agent_server: Arc<AgentServerController>,
     pub agent_client: AgentClient,
     pub session: Arc<SessionManager>,
+    pub manual_pair: Arc<ManualPairManager>,
     pub clipboard: Arc<ClipboardSyncHandle>,
     pub managed_sunshine: Arc<ManagedSunshineRunner>,
     pub managed_easytier: Arc<ManagedEasyTierRunner>,
@@ -886,6 +890,137 @@ pub async fn init_sunshine(
     }
 
     Ok(summary)
+}
+
+/// 绑定本机已有 Sunshine 网页后台账号密码（免 UAC、不覆盖用户原密码），供远程免 PIN 自动配对与应用管理使用
+#[tauri::command]
+pub async fn bind_sunshine_credentials_cmd(
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+    username: String,
+    password: String,
+) -> AppResult<HostRuntimeInfo> {
+    let clean_user = username.trim().to_string();
+    if clean_user.is_empty()
+        || clean_user.len() > 64
+        || clean_user.starts_with('-')
+        || clean_user.chars().any(|c| c.is_control())
+    {
+        return Err(AppError::InvalidInput("Sunshine 用户名格式非法".to_string()));
+    }
+    if password.is_empty() || password.len() > 256 || password.chars().any(|c| c.is_control()) {
+        return Err(AppError::InvalidInput("Sunshine 密码不能为空或包含控制字符".to_string()));
+    }
+
+    let paths = state
+        .config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .paths
+        .clone();
+    let exe = tokio::task::spawn_blocking(move || detect_all_tools(&paths).sunshine.path)
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| AppError::Sunshine("未检测到本机 Sunshine".to_string()))?;
+
+    let client = SunshineClient::new(
+        PathBuf::from(&exe).as_path(),
+        clean_user.clone(),
+        password.clone(),
+    )?;
+    client.verify_credentials().await?;
+
+    let pw_to_save = password;
+    tokio::task::spawn_blocking(move || store_sunshine_password(&pw_to_save))
+        .await
+        .map_err(|e| AppError::Sunshine(format!("保存凭据线程异常: {e}")))??;
+
+    {
+        let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = cfg.clone();
+        next.host.sunshine_user = clean_user;
+        save_config(&next)?;
+        *cfg = next.clone();
+        let _ = app.emit("config://updated", &next);
+    }
+
+    Ok(build_host_runtime_info(&state).await)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MoonlightPairStatusDto {
+    pub paired: bool,
+    pub apps: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[tauri::command]
+pub async fn check_moonlight_paired_cmd(
+    state: State<'_, AppRuntimeState>,
+    host_ip: String,
+) -> AppResult<MoonlightPairStatusDto> {
+    let safe_ip = validate_agent_host_ip(&host_ip)?.to_string();
+    let paths = state
+        .config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .paths
+        .clone();
+    let ml = tokio::task::spawn_blocking(move || detect_all_tools(&paths).moonlight.path)
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| AppError::Moonlight("未检测到 Moonlight.exe".to_string()))?;
+
+    match query_moonlight_pair_state(PathBuf::from(ml).as_path(), &safe_ip).await {
+        MoonlightPairCheck::Paired(apps) => Ok(MoonlightPairStatusDto {
+            paired: true,
+            apps,
+            error: None,
+        }),
+        MoonlightPairCheck::NotPaired => Ok(MoonlightPairStatusDto {
+            paired: false,
+            apps: Vec::new(),
+            error: None,
+        }),
+        MoonlightPairCheck::Unreachable(err) => Ok(MoonlightPairStatusDto {
+            paired: false,
+            apps: Vec::new(),
+            error: Some(err),
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn start_manual_pair_cmd(
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+    host_ip: String,
+) -> AppResult<ManualPairStartInfo> {
+    let safe_ip = validate_agent_host_ip(&host_ip)?.to_string();
+    let paths = state
+        .config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .paths
+        .clone();
+    let ml = tokio::task::spawn_blocking(move || detect_all_tools(&paths).moonlight.path)
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| AppError::Moonlight("未检测到 Moonlight.exe".to_string()))?;
+
+    state
+        .manual_pair
+        .start(PathBuf::from(ml), safe_ip, app)
+        .await
+}
+
+#[tauri::command]
+pub fn cancel_manual_pair_cmd(state: State<'_, AppRuntimeState>) -> AppResult<()> {
+    state.manual_pair.cancel();
+    Ok(())
 }
 
 #[tauri::command]

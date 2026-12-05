@@ -260,6 +260,12 @@ describe("Light Desktop Workspace (Sidebar + Devices Hero)", () => {
     expect(screen.getByText("游戏模式")).toBeInTheDocument();
     expect(screen.getByText("快速启动")).toBeInTheDocument();
 
+    // Click PIN pairing button to open 4-digit PIN modal
+    fireEvent.click(screen.getByRole("button", { name: /PIN 配对/ }));
+    expect(screen.getByText(/首次连接需完成 Moonlight 配对/)).toBeInTheDocument();
+    expect(screen.getByText("4829")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "取消配对" }));
+
     // Switch to offline peer via sidebar
     fireEvent.click(screen.getByRole("button", { name: /S-44/ }));
     expect(screen.getByRole("heading", { name: "S-44" })).toBeInTheDocument();

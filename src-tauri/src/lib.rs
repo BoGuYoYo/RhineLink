@@ -79,11 +79,13 @@ pub fn run() {
     let agent_client = AgentClient::new(identity.clone());
     let agent_server = Arc::new(AgentServerController::default());
     let session = Arc::new(SessionManager::default());
+    let manual_pair = Arc::new(crate::moonlight::pair::ManualPairManager::default());
     let managed_sunshine = Arc::new(crate::runtime::ManagedSunshineRunner::default());
     let managed_easytier = Arc::new(crate::easytier::runner::ManagedEasyTierRunner::default());
     let last_tailscale = Arc::new(RwLock::new(None));
 
     let exit_session = session.clone();
+    let exit_manual_pair = manual_pair.clone();
     let exit_sunshine = managed_sunshine.clone();
     let exit_easytier = managed_easytier.clone();
     let exit_agent = agent_server.clone();
@@ -131,6 +133,7 @@ pub fn run() {
                 agent_server: agent_server.clone(),
                 agent_client: agent_client.clone(),
                 session: session.clone(),
+                manual_pair: manual_pair.clone(),
                 clipboard: clipboard.clone(),
                 managed_sunshine: managed_sunshine.clone(),
                 managed_easytier: managed_easytier.clone(),
@@ -320,6 +323,7 @@ pub fn run() {
             commands::get_host_runtime_info,
             commands::toggle_host_agent,
             commands::init_sunshine,
+            commands::bind_sunshine_credentials_cmd,
             commands::sync_sunshine_apps_cmd,
             commands::list_local_sunshine_clients,
             commands::unpair_sunshine_client,
@@ -330,6 +334,9 @@ pub fn run() {
             commands::get_remote_displays,
             commands::get_remote_apps,
             commands::select_remote_display,
+            commands::check_moonlight_paired_cmd,
+            commands::start_manual_pair_cmd,
+            commands::cancel_manual_pair_cmd,
             commands::connect_host,
             commands::disconnect_session,
             commands::get_session_state,
@@ -355,6 +362,7 @@ pub fn run() {
 
     app.run(move |_app_handle, event| {
         if let RunEvent::Exit = event {
+            exit_manual_pair.cancel();
             exit_clipboard.shutdown();
             exit_sunshine.stop();
             exit_easytier.stop();

@@ -3,8 +3,11 @@ use crate::client::ws::ClientWsController;
 use crate::clipboard::ClipboardSyncHandle;
 use crate::display::primary_display_resolution;
 use crate::error::{AppError, AppResult};
-use crate::moonlight::args::{build_quit_args, build_stream_args, translate_moonlight_error};
-use crate::moonlight::pair::auto_pair_host;
+use crate::moonlight::args::{
+    build_quit_args, build_stream_args, decode_console_output, resolve_effective_host_app,
+    translate_moonlight_error,
+};
+use crate::moonlight::pair::{auto_pair_host, query_moonlight_pair_state, MoonlightPairCheck};
 use crate::power::set_keep_awake;
 use crate::profiles::Profile;
 use chrono::Utc;
@@ -312,8 +315,8 @@ impl SessionManager {
                         Ok(st) => {
                             let combined = format!(
                                 "{}\n{}",
-                                String::from_utf8_lossy(&stdout_buf),
-                                String::from_utf8_lossy(&stderr_buf)
+                                decode_console_output(&stdout_buf),
+                                decode_console_output(&stderr_buf)
                             );
                             Some(translate_moonlight_error(st.code(), &combined))
                         }
@@ -372,7 +375,7 @@ impl SessionManager {
 
         // 先校验参数再抢占状态机，防止非法参数触发无谓状态抖动
         let native_res = primary_display_resolution();
-        let args = build_stream_args(&host_ip, &profile, native_res)?;
+        let _ = build_stream_args(&host_ip, &profile, native_res)?;
 
         let initial_state = if auto_pair {
             SessionState::Pairing
@@ -386,48 +389,106 @@ impl SessionManager {
         let local_name =
             std::env::var("COMPUTERNAME").unwrap_or_else(|_| "RhineLink-PC".to_string());
 
-        if auto_pair {
-            let hello_res = tokio::select! {
-                _ = cancel_rx.changed() => {
-                    self.rollback_if_gen(gen, None, &app_handle);
-                    return Err(AppError::Moonlight("连接已被用户取消".to_string()));
-                }
-                res = agent_client.hello(&host_ip, agent_port) => res,
-            };
+        // 1. 先执行无头 Moonlight 配对探测（~300ms）：
+        //    - 已配对：直接获取真实可用应用列表，跳过多余配对流程；
+        //    - 未配对：绝不盲目启动 `Moonlight stream`（否则直接弹出「计算机尚未配对」），
+        //      而是检查互信并自动免 PIN 配对，或在无法自动配对时返回结构化引导错误码。
+        let pair_check = tokio::select! {
+            _ = cancel_rx.changed() => {
+                self.rollback_if_gen(gen, None, &app_handle);
+                return Err(AppError::Moonlight("连接已被用户取消".to_string()));
+            }
+            res = query_moonlight_pair_state(&moonlight_exe, &host_ip) => res,
+        };
 
-            if let Ok(hello) = hello_res {
-                if *cancel_rx.borrow() {
-                    self.rollback_if_gen(gen, None, &app_handle);
-                    return Err(AppError::Moonlight("连接已被用户取消".to_string()));
+        let available_apps: Vec<String> = match pair_check {
+            MoonlightPairCheck::Paired(apps) => apps,
+            MoonlightPairCheck::Unreachable(reason) => {
+                self.rollback_if_gen(gen, Some(reason.clone()), &app_handle);
+                return Err(AppError::Moonlight(reason));
+            }
+            MoonlightPairCheck::NotPaired => {
+                if !auto_pair {
+                    let msg =
+                        "NEED_MANUAL_PAIR:该主机尚未与本机 Moonlight 配对，请先完成一次性配对"
+                            .to_string();
+                    self.rollback_if_gen(gen, Some(msg.clone()), &app_handle);
+                    return Err(AppError::Moonlight(msg));
                 }
-                if hello.trusted {
-                    let pair_res = tokio::select! {
-                        _ = cancel_rx.changed() => {
-                            self.rollback_if_gen(gen, None, &app_handle);
-                            return Err(AppError::Moonlight("连接已被用户取消".to_string()));
+
+                let hello_res = tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        self.rollback_if_gen(gen, None, &app_handle);
+                        return Err(AppError::Moonlight("连接已被用户取消".to_string()));
+                    }
+                    res = agent_client.hello(&host_ip, agent_port) => res,
+                };
+
+                match hello_res {
+                    Ok(hello) if hello.trusted => {
+                        let pair_res = tokio::select! {
+                            _ = cancel_rx.changed() => {
+                                self.rollback_if_gen(gen, None, &app_handle);
+                                return Err(AppError::Moonlight("连接已被用户取消".to_string()));
+                            }
+                            res = auto_pair_host(
+                                &moonlight_exe,
+                                &agent_client,
+                                &host_ip,
+                                agent_port,
+                                &local_name,
+                            ) => res,
+                        };
+                        match pair_res {
+                            Ok(apps) => apps,
+                            Err(e) => {
+                                let msg = format!("NEED_PAIR_HOST_UNREADY:{e}");
+                                self.rollback_if_gen(gen, Some(msg.clone()), &app_handle);
+                                return Err(AppError::Moonlight(msg));
+                            }
                         }
-                        res = auto_pair_host(
-                            &moonlight_exe,
-                            &agent_client,
-                            &host_ip,
-                            agent_port,
-                            &local_name,
-                        ) => res,
-                    };
-                    if let Err(e) = pair_res {
-                        tracing::warn!("自动配对提示（如已配对可忽略并继续连接）: {e}");
+                    }
+                    Ok(_) => {
+                        let msg = "NEED_TRUST_OR_PAIR:该主机尚未与本机建立互信，无法自动免 PIN 配对。请点击「立即互信」在被控端批准，或使用「手动 4 位 PIN 配对」。".to_string();
+                        self.rollback_if_gen(gen, Some(msg.clone()), &app_handle);
+                        return Err(AppError::Auth(msg));
+                    }
+                    Err(_) => {
+                        let msg = "NEED_MANUAL_PAIR:该主机尚未与本机 Moonlight 配对（且未连上被控端 RhineLink Host 控制服务），请使用「手动 4 位 PIN 配对」完成一次性配对。".to_string();
+                        self.rollback_if_gen(gen, Some(msg.clone()), &app_handle);
+                        return Err(AppError::Moonlight(msg));
                     }
                 }
             }
-        }
+        };
 
         if *cancel_rx.borrow() {
             self.rollback_if_gen(gen, None, &app_handle);
             return Err(AppError::Moonlight("连接已被用户取消".to_string()));
         }
 
+        // 2. 根据被控端实际发布的应用列表自动解析目标应用（如宿主机仅有 "Desktop" 则自动回退，不再报找不到 RL·Desktop）
+        let effective_app = resolve_effective_host_app(&profile.host_app, &available_apps);
+        let mut effective_profile = profile.clone();
+        if effective_app != effective_profile.host_app {
+            tracing::info!(
+                "被控端未同步「{}」，已自动回退至可用应用「{}」",
+                effective_profile.host_app,
+                effective_app
+            );
+            effective_profile.host_app = effective_app.clone();
+        }
+        let args = match build_stream_args(&host_ip, &effective_profile, native_res) {
+            Ok(a) => a,
+            Err(e) => {
+                self.rollback_if_gen(gen, Some(e.to_string()), &app_handle);
+                return Err(e);
+            }
+        };
+
         if !self.update_if_gen(gen, &app_handle, |s| {
             s.state = SessionState::Starting;
+            s.app_name = Some(effective_app);
         }) {
             return Err(AppError::Moonlight("会话已被取消或覆盖".to_string()));
         }

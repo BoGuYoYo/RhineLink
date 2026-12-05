@@ -40,6 +40,7 @@ interface AppStore {
   showWizard: boolean;
   selectedDeviceIp: string | null;
   devicesViewMode: "detail" | "all";
+  lastConnectError: string | null;
 
   pushToast: (level: ToastItem["level"], text: string) => void;
   dismissToast: (id: string) => void;
@@ -446,6 +447,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   showWizard: false,
   selectedDeviceIp: null,
   devicesViewMode: "detail",
+  lastConnectError: null,
 
   pushToast: (level, text) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -624,16 +626,29 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   connect: async (params) => {
+    set({ lastConnectError: null });
     try {
       const snap = await api.connectHost(params);
-      set({ session: snap });
+      set({ session: snap, lastConnectError: null });
       get().pushToast(
         "success",
         `正在连接 ${params.hostName}（耗时 ${snap.connect_ms ?? 0}ms）`
       );
       return true;
     } catch (err) {
-      get().pushToast("error", `连接失败: ${String(err)}`);
+      const raw = String(err);
+      set({ lastConnectError: raw });
+      const isPairRequired =
+        raw.includes("NEED_TRUST_OR_PAIR:") ||
+        raw.includes("NEED_PAIR_HOST_UNREADY:") ||
+        raw.includes("NEED_MANUAL_PAIR:");
+      const cleaned = raw
+        .replace(/^(?:.*?)(NEED_TRUST_OR_PAIR|NEED_PAIR_HOST_UNREADY|NEED_MANUAL_PAIR):/, "")
+        .trim();
+      get().pushToast(
+        isPairRequired ? "warn" : "error",
+        isPairRequired ? cleaned : `连接失败: ${cleaned}`
+      );
       return false;
     }
   },

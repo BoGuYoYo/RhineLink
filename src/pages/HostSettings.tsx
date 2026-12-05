@@ -26,6 +26,8 @@ export function HostSettings() {
   const [selectedOutput, setSelectedOutput] = useState("");
   const [allowLan, setAllowLan] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [bindUser, setBindUser] = useState("");
+  const [bindPassword, setBindPassword] = useState("");
   const [sunshineClients, setSunshineClients] = useState<
     SunshinePairedClient[]
   >([]);
@@ -49,7 +51,32 @@ export function HostSettings() {
         ""
     );
     setSelectedOutput(config.host.output_name || "");
+    setBindUser((prev) => prev || config.host.sunshine_user || "");
   }, [hostInfo, config]);
+
+  const handleBindSunshineCreds = async () => {
+    if (!bindUser.trim() || !bindPassword) {
+      pushToast("warn", "请填写本机已有 Sunshine 网页后台的用户名与密码");
+      return;
+    }
+    setBusy(true);
+    try {
+      const info = await api.bindSunshineCredentials(
+        bindUser.trim(),
+        bindPassword
+      );
+      setBindPassword("");
+      await refreshHostInfo();
+      pushToast(
+        "success",
+        `Sunshine 凭据验证并绑定成功（${info.sunshine_service.state_text}），现在支持远程免 PIN 自动配对`
+      );
+    } catch (err) {
+      pushToast("error", String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleInitSunshine = async () => {
     setBusy(true);
@@ -325,6 +352,39 @@ export function HostSettings() {
             <Monitor className="h-3.5 w-3.5" strokeWidth={1.75} />
             同步 RL·Desktop / RL·Game / RL·Headless / RL·Steam
           </button>
+        </div>
+
+        {/* Bind existing Sunshine WebUI credentials without overwriting user's password */}
+        <div className="mt-4 rounded-xl border border-chrome-200 bg-chrome-50/70 p-4">
+          <div className="text-xs font-semibold text-ink-900">
+            已有本机 Sunshine？直接绑定现有网页后台账号（免 UAC，不修改原密码）
+          </div>
+          <p className="mt-1 text-[11px] text-ink-500">
+            如果你原本就安装并配置过 Sunshine，输入 https://localhost:47990 的登录用户名与密码即可让互信控制端全自动免 PIN 配对。
+          </p>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <input
+              value={bindUser}
+              onChange={(e) => setBindUser(e.target.value)}
+              placeholder="Sunshine 用户名"
+              className="w-40 rounded-xl border border-chrome-300 bg-white px-3 py-1.5 font-mono text-xs text-ink-900 focus:border-brand-500 focus:outline-none"
+            />
+            <input
+              type="password"
+              value={bindPassword}
+              onChange={(e) => setBindPassword(e.target.value)}
+              placeholder="Sunshine 密码"
+              className="w-48 rounded-xl border border-chrome-300 bg-white px-3 py-1.5 font-mono text-xs text-ink-900 focus:border-brand-500 focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleBindSunshineCreds}
+              className="rounded-xl bg-ink-900 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-ink-700 disabled:opacity-50"
+            >
+              验证并绑定凭据
+            </button>
+          </div>
         </div>
       </div>
 
