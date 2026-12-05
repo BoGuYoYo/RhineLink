@@ -1,7 +1,8 @@
 use crate::agent::routes::{build_router, AgentState};
+use crate::config::NetworkMode;
 use crate::error::{AppError, AppResult};
-use crate::paths::detect_all_tools;
-use crate::tailscale::status::get_self_ipv4;
+use crate::paths::{detect_all_tools, easytier_cli_for_core};
+use crate::tailscale::status::get_self_ipv4 as get_tailscale_self_ipv4;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -80,26 +81,56 @@ impl AgentServerController {
         self.stop_locked(&mut guard).await;
     }
 
-    /// 绑定到本机 Tailscale 100.x IP 启动 Host Agent；若 Tailscale 未连接则仅绑定 127.0.0.1
+    /// 按当前组网模式绑定 Host Agent：
+    /// - EasyTier 模式：绑定 EasyTier 虚拟网卡 IP（未就绪时先回退 127.0.0.1，待组网连上后自动重绑）；
+    /// - Tailscale 模式：绑定 Tailscale 100.x IP（未就绪时回退 127.0.0.1）；
+    /// - Direct 局域网模式：绑定 0.0.0.0（仍受私网来源过滤与 Ed25519 鉴权保护）。
     pub async fn start(&self, state: AgentState) -> AppResult<SocketAddr> {
-        let (port, paths) = {
+        let (port, paths, mode, et_rpc_port) = {
             let cfg = state.config.read().unwrap_or_else(|e| e.into_inner());
-            (cfg.host.agent_port, cfg.paths.clone())
+            (
+                cfg.host.agent_port,
+                cfg.paths.clone(),
+                cfg.network_mode,
+                cfg.easytier.rpc_port,
+            )
         };
-        let ts_path = tokio::task::spawn_blocking(move || detect_all_tools(&paths).tailscale.path)
-            .await
-            .ok()
-            .flatten();
 
-        let bind_ip: Ipv4Addr = match ts_path {
-            Some(path) => match get_self_ipv4(PathBuf::from(path).as_path()).await {
-                Ok(ip) => ip,
-                Err(e) => {
-                    tracing::warn!("未能获取本机 Tailscale IPv4，Agent 回退绑定 127.0.0.1: {e}");
-                    Ipv4Addr::LOCALHOST
+        let bind_ip: Ipv4Addr = match mode {
+            NetworkMode::Easytier => {
+                let core_path =
+                    tokio::task::spawn_blocking(move || detect_all_tools(&paths).easytier.path)
+                        .await
+                        .ok()
+                        .flatten();
+                match core_path.and_then(|p| easytier_cli_for_core(PathBuf::from(p).as_path())) {
+                    Some(cli) => match crate::easytier::status::get_self_ipv4(&cli, et_rpc_port).await {
+                        Ok(ip) => ip,
+                        Err(_) => Ipv4Addr::LOCALHOST,
+                    },
+                    None => Ipv4Addr::LOCALHOST,
                 }
-            },
-            None => Ipv4Addr::LOCALHOST,
+            }
+            NetworkMode::Tailscale => {
+                let ts_path =
+                    tokio::task::spawn_blocking(move || detect_all_tools(&paths).tailscale.path)
+                        .await
+                        .ok()
+                        .flatten();
+                match ts_path {
+                    Some(path) => match get_tailscale_self_ipv4(PathBuf::from(path).as_path()).await {
+                        Ok(ip) => ip,
+                        Err(e) => {
+                            tracing::warn!(
+                                "未能获取本机 Tailscale IPv4，Agent 回退绑定 127.0.0.1: {e}"
+                            );
+                            Ipv4Addr::LOCALHOST
+                        }
+                    },
+                    None => Ipv4Addr::LOCALHOST,
+                }
+            }
+            NetworkMode::Direct => Ipv4Addr::UNSPECIFIED,
         };
 
         let addr = SocketAddr::new(IpAddr::V4(bind_ip), port);

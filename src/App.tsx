@@ -18,6 +18,7 @@ import { Connect } from "@/pages/Connect";
 import { Devices } from "@/pages/Devices";
 import { Diagnostics } from "@/pages/Diagnostics";
 import { HostSettings } from "@/pages/HostSettings";
+import { Network } from "@/pages/Network";
 import { Profiles } from "@/pages/Profiles";
 import { Settings } from "@/pages/Settings";
 import { Transfer } from "@/pages/Transfer";
@@ -199,6 +200,7 @@ function AppShell() {
           <main className="flex-1 overflow-y-auto px-7 py-6">
             <Routes>
               <Route path="/" element={<Devices />} />
+              <Route path="/network" element={<Network />} />
               <Route path="/connect/:ip" element={<Connect />} />
               <Route path="/profiles" element={<Profiles />} />
               <Route path="/host" element={<HostSettings />} />

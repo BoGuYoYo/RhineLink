@@ -146,7 +146,7 @@ export function Transfer() {
             {sending ? "正在分片传输中..." : "点击选择本地文件开始发送（支持多选）"}
           </div>
           <div className="mt-1 text-xs text-ink-500">
-            每片 4MB + SHA-256 逐片校验，全程加密运行在 Tailscale WireGuard 隧道内
+            每片 4MB + SHA-256 逐片校验，全程加密运行在 EasyTier / 局域网 / Tailscale 私网通道内
           </div>
         </button>
       </div>

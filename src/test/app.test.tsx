@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { LatencyBadge } from "@/components/LatencyBadge";
 import { Sidebar } from "@/components/Sidebar";
 import { Devices } from "@/pages/Devices";
+import { Network } from "@/pages/Network";
 import { useAppStore } from "@/stores/appStore";
 
 describe("LatencyBadge", () => {
@@ -129,8 +130,19 @@ describe("Light Desktop Workspace (Sidebar + Devices Hero)", () => {
         log_level: "info",
         hotkey: "Ctrl+Alt+Shift+R",
         onboarding_completed: true,
+        network_mode: "easytier",
+        easytier: {
+          enabled: true,
+          network_name: "rhine-demo",
+          public_nodes: ["tcp://public.easytier.top:11010"],
+          virtual_ipv4: "",
+          rpc_port: 15898,
+          latency_first: true,
+          enable_kcp_proxy: false,
+          private_mode: true,
+        },
         github_mirror: "",
-        paths: { tailscale: "", sunshine: "", moonlight: "" },
+        paths: { easytier: "", tailscale: "", sunshine: "", moonlight: "" },
         host: {
           enabled: true,
           agent_port: 47100,
@@ -256,5 +268,18 @@ describe("Light Desktop Workspace (Sidebar + Devices Hero)", () => {
     // Switch to all devices view
     fireEvent.click(screen.getByRole("button", { name: "全部设备" }));
     expect(screen.getByRole("heading", { name: "全部设备" })).toBeInTheDocument();
+  });
+
+  it("renders EasyTier zero-install network settings and room pairing controls", () => {
+    render(
+      <MemoryRouter initialEntries={["/network"]}>
+        <Network />
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText("虚拟组网与免装穿透")).toBeInTheDocument();
+    expect(screen.getByText("EasyTier 内置绿色版")).toBeInTheDocument();
+    expect(screen.getByText("生成随机房间")).toBeInTheDocument();
+    expect(screen.getByText("粘贴口令并加入")).toBeInTheDocument();
   });
 });

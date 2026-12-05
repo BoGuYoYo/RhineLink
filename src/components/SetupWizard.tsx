@@ -9,7 +9,12 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { api, type AppRole, type RuntimeComponent } from "@/api/tauri";
+import {
+  api,
+  type AppRole,
+  type NetworkMode,
+  type RuntimeComponent,
+} from "@/api/tauri";
 import { useAppStore } from "@/stores/appStore";
 
 export function SetupWizard() {
@@ -27,12 +32,14 @@ export function SetupWizard() {
   } = useAppStore();
 
   const [roles, setRoles] = useState<AppRole[]>(["host", "client"]);
+  const [networkMode, setNetworkMode] = useState<NetworkMode>("easytier");
   const [mirror, setMirror] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
   useEffect(() => {
     if (!showWizard || !config) return;
     setRoles(config.role.length > 0 ? config.role : ["host", "client"]);
+    setNetworkMode(config.network_mode ?? "easytier");
     setMirror(config.github_mirror ?? "");
   }, [showWizard, config]);
 
@@ -45,6 +52,25 @@ export function SetupWizard() {
     info: NonNullable<typeof tools>["tailscale"];
   }> = tools
     ? [
+        ...(networkMode === "easytier"
+          ? [
+              {
+                component: "easytier" as RuntimeComponent,
+                label: "EasyTier（免装 P2P 组网）",
+                note: "随包内置绿色版，无需安装 Tailscale、免注册账号，退出即清理网卡",
+                info: tools.easytier,
+              },
+            ]
+          : networkMode === "tailscale"
+          ? [
+              {
+                component: "tailscale" as RuntimeComponent,
+                label: "Tailscale（可选内网穿透）",
+                note: "官方稳定版 MSI + SHA-256 校验，安装网卡驱动需确认一次 UAC",
+                info: tools.tailscale,
+              },
+            ]
+          : []),
         {
           component: "moonlight",
           label: "Moonlight（控制端）",
@@ -56,12 +82,6 @@ export function SetupWizard() {
           label: "Sunshine（被控端）",
           note: "随包内置便携版可用户态运行；需要虚拟手柄时可再装服务版 MSI",
           info: tools.sunshine,
-        },
-        {
-          component: "tailscale",
-          label: "Tailscale（内网穿透）",
-          note: "官方稳定版 MSI + SHA-256 校验，安装网卡驱动需确认一次 UAC",
-          info: tools.tailscale,
         },
       ]
     : [];
@@ -138,6 +158,7 @@ export function SetupWizard() {
       const ok = await saveConfig({
         ...config,
         role: roles,
+        network_mode: networkMode,
         github_mirror: mirror.trim(),
         onboarding_completed: true,
         host: {
@@ -222,6 +243,36 @@ export function SetupWizard() {
             placeholder="留空直连 GitHub；网络较慢时可填 HTTPS 镜像前缀"
             className="min-w-[220px] flex-1 rounded-lg border border-chrome-200 bg-white px-2.5 py-1 font-mono text-[11px] text-ink-900 focus:border-brand-500 focus:outline-none"
           />
+        </div>
+
+        {/* Step 0: Network Engine Selector */}
+        <div className="mt-4">
+          <div className="mb-2 text-xs font-semibold text-ink-700">
+            组网模式选择（默认免安装 Tailscale）
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            {(
+              [
+                { id: "easytier" as NetworkMode, title: "EasyTier 绿色版", sub: "免装免账号跨公网" },
+                { id: "direct" as NetworkMode, title: "局域网直连", sub: "零驱动零 UAC" },
+                { id: "tailscale" as NetworkMode, title: "Tailscale 兼容", sub: "使用已有 Tailnet" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setNetworkMode(opt.id)}
+                className={`rounded-xl border px-3 py-2 text-left transition ${
+                  networkMode === opt.id
+                    ? "border-brand-500 bg-brand-50/70"
+                    : "border-chrome-200 bg-white hover:border-chrome-300"
+                }`}
+              >
+                <div className="text-xs font-semibold text-ink-900">{opt.title}</div>
+                <div className="mt-0.5 text-[10px] text-ink-500">{opt.sub}</div>
+              </button>
+            ))}
+          </div>
         </div>
 
         {/* Step 1: 3-piece toolchain check */}

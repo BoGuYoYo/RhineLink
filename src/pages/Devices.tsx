@@ -71,6 +71,7 @@ export function Devices() {
     disconnect,
     pushToast,
     saveConfig,
+    applyConfig,
     saveProfile,
   } = useAppStore();
 
@@ -94,6 +95,8 @@ export function Devices() {
     wol_relay: string;
   } | null>(null);
   const [quickAddModal, setQuickAddModal] = useState(false);
+  const [manualModal, setManualModal] = useState(false);
+  const [manualDraft, setManualDraft] = useState({ name: "", ip: "", mac: "" });
   const [quickDraft, setQuickDraft] = useState({
     name: "",
     host_app: "RL·Desktop",
@@ -316,6 +319,44 @@ export function Devices() {
     }
   };
 
+  const handleAddManualDevice = async () => {
+    const name = manualDraft.name.trim();
+    const ip = manualDraft.ip.trim();
+    if (!name || !ip) {
+      pushToast("warn", "请填写设备名称与私网/局域网 IP");
+      return;
+    }
+    try {
+      if (isTauriRuntime()) {
+        const saved = await api.addManualDevice(
+          name,
+          ip,
+          manualDraft.mac.trim() || undefined
+        );
+        applyConfig(saved);
+        await refreshDevices();
+      }
+      pushToast("success", `已添加直连设备 ${name} (${ip})`);
+      setManualModal(false);
+      setManualDraft({ name: "", ip: "", mac: "" });
+    } catch (err) {
+      pushToast("error", `添加设备失败: ${String(err)}`);
+    }
+  };
+
+  const handleRemoveManualDevice = async (ip: string, name: string) => {
+    try {
+      if (isTauriRuntime()) {
+        const saved = await api.removeManualDevice(ip);
+        applyConfig(saved);
+        await refreshDevices();
+      }
+      pushToast("info", `已移除手动设备 ${name}`);
+    } catch (err) {
+      pushToast("error", String(err));
+    }
+  };
+
   const handleAddQuickLaunch = async () => {
     const name = quickDraft.name.trim();
     const hostApp = quickDraft.host_app.trim();
@@ -415,17 +456,111 @@ export function Devices() {
           </div>
         )}
 
-        <div className="rounded-2xl border border-dashed border-chrome-300 bg-chrome-50/70 px-8 py-16 text-center">
+        <div className="rounded-2xl border border-dashed border-chrome-300 bg-chrome-50/70 px-8 py-14 text-center">
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-brand-50 text-brand-600">
             <Wifi className="h-6 w-6" strokeWidth={1.75} />
           </div>
           <h2 className="mt-4 text-base font-semibold text-ink-900">
-            当前 Tailnet 中暂无其他设备
+            {config?.network_mode === "easytier"
+              ? "尚未加入 EasyTier 组网或暂无在线对端"
+              : config?.network_mode === "direct"
+              ? "尚未添加局域网直连设备"
+              : "当前组网中暂无其他在线设备"}
           </h2>
           <p className="mx-auto mt-2 max-w-md text-xs leading-relaxed text-ink-500">
-            在另一台电脑登录同一 Tailscale 账号并启动 RhineLink 后，设备会自动出现在左侧列表中，支持一键免 PIN 串流、剪贴板同步与分片文件传输。
+            {config?.network_mode === "easytier"
+              ? "无需安装 Tailscale，点击下方「配置免装组网」生成或粘贴房间口令，两台电脑即可跨公网加密直连；同局域网也可直接手动添加设备 IP。"
+              : "点击下方按钮手动添加同局域网或已有私网中的被控端 IP，即可一键串流与传文件。"}
           </p>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+            {config?.network_mode === "easytier" && (
+              <button
+                type="button"
+                onClick={() => navigate("/network")}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-brand-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-brand-700"
+              >
+                配置 EasyTier 免装组网
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setManualModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-chrome-300 bg-white px-4 py-2 text-xs font-medium text-ink-700 transition hover:border-brand-500 hover:text-brand-600"
+            >
+              <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+              手动添加局域网/直连设备
+            </button>
+          </div>
         </div>
+
+        {manualModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink-900/35 p-4 backdrop-blur-[2px]">
+            <div className="w-full max-w-md rounded-2xl border border-chrome-200 bg-white p-6 shadow-popover">
+              <div className="flex items-start justify-between">
+                <div>
+                  <h3 className="text-base font-semibold text-ink-900">
+                    手动添加直连设备
+                  </h3>
+                  <p className="mt-1 text-xs text-ink-500">
+                    支持局域网私网 IP（192.168.x.x / 10.x.x.x / 172.16.x.x）或虚拟组网 IP
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setManualModal(false)}
+                  className="rounded-lg p-1 text-ink-400 hover:bg-chrome-100 hover:text-ink-700"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="mt-4 space-y-3 text-xs">
+                <div>
+                  <label className="mb-1 block font-medium text-ink-700">设备名称</label>
+                  <input
+                    value={manualDraft.name}
+                    onChange={(e) => setManualDraft({ ...manualDraft, name: e.target.value })}
+                    placeholder="例如：家里游戏主机"
+                    className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-medium text-ink-700">私网 / 局域网 IP</label>
+                  <input
+                    value={manualDraft.ip}
+                    onChange={(e) => setManualDraft({ ...manualDraft, ip: e.target.value })}
+                    placeholder="例如：192.168.1.50 或 10.126.126.25"
+                    className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 font-mono text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-medium text-ink-700">MAC 地址（可选，用于 WOL 唤醒）</label>
+                  <input
+                    value={manualDraft.mac}
+                    onChange={(e) => setManualDraft({ ...manualDraft, mac: e.target.value })}
+                    placeholder="AA:BB:CC:DD:EE:FF"
+                    className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 font-mono text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
+                  />
+                </div>
+              </div>
+              <div className="mt-5 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setManualModal(false)}
+                  className="rounded-xl border border-chrome-300 bg-white px-4 py-2 text-xs font-medium text-ink-700 hover:bg-chrome-100"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAddManualDevice}
+                  className="rounded-xl bg-brand-600 px-4 py-2 text-xs font-semibold text-white hover:bg-brand-700"
+                >
+                  保存设备
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -628,7 +763,7 @@ export function Devices() {
                         onClick={() => navigate("/diagnostics")}
                         className="rounded-full bg-amber-400/90 px-3 py-1 text-[11px] font-semibold text-ink-900 shadow-sm transition hover:bg-amber-300"
                       >
-                        当前经 DERP 中继，点此诊断直连
+                        当前经中继连接，点此诊断直连
                       </button>
                     )}
                   </div>
@@ -885,12 +1020,16 @@ export function Devices() {
                 全部设备
               </h1>
               <p className="mt-0.5 text-xs text-ink-500">
-                在线节点 {peers.filter((p) => p.online).length}/{peers.length} ·
-                仅通过 Tailscale 100.x 私网互联
+                在线节点 {peers.filter((p) => p.online).length}/{peers.length} ·{" "}
+                {config?.network_mode === "easytier"
+                  ? "EasyTier 绿色加密私网"
+                  : config?.network_mode === "direct"
+                  ? "局域网直连模式"
+                  : "Tailscale 100.x 私网互联"}
               </p>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <div className="relative">
                 <Search
                   className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-400"
@@ -900,9 +1039,17 @@ export function Devices() {
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="搜索主机名或 IP..."
-                  className="w-48 rounded-xl border border-chrome-200 bg-chrome-50 py-1.5 pl-8 pr-3 text-xs text-ink-900 placeholder:text-ink-400 focus:border-brand-500 focus:bg-white focus:outline-none"
+                  className="w-44 rounded-xl border border-chrome-200 bg-chrome-50 py-1.5 pl-8 pr-3 text-xs text-ink-900 placeholder:text-ink-400 focus:border-brand-500 focus:bg-white focus:outline-none"
                 />
               </div>
+              <button
+                type="button"
+                onClick={() => setManualModal(true)}
+                className="inline-flex items-center gap-1 rounded-xl border border-brand-200 bg-brand-50 px-3 py-1.5 text-xs font-medium text-brand-700 transition hover:bg-brand-100"
+              >
+                <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                添加设备
+              </button>
               <button
                 type="button"
                 onClick={() => refreshDevices()}
@@ -939,7 +1086,7 @@ export function Devices() {
                 </div>
               </div>
               <div className="text-xs text-ink-500">
-                Tailscale v{tailscale?.version.split("-")[0]}
+                {tailscale?.version}
               </div>
             </div>
           )}
@@ -1021,6 +1168,17 @@ export function Devices() {
                     >
                       详情
                     </button>
+                    {peer.id.startsWith("manual-") && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleRemoveManualDevice(peer.ip4, peer.hostname)
+                        }
+                        className="rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-600 transition hover:bg-rose-100"
+                      >
+                        移除
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -1125,6 +1283,76 @@ export function Devices() {
                 className="rounded-xl bg-brand-600 px-4 py-2 text-xs font-semibold text-white hover:bg-brand-700"
               >
                 保存并发送魔术包
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Manual Direct/LAN Device Modal */}
+      {manualModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink-900/35 p-4 backdrop-blur-[2px]">
+          <div className="w-full max-w-md rounded-2xl border border-chrome-200 bg-white p-6 shadow-popover">
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="text-base font-semibold text-ink-900">
+                  手动添加直连设备
+                </h3>
+                <p className="mt-1 text-xs text-ink-500">
+                  支持局域网私网 IP（192.168.x.x / 10.x.x.x / 172.16.x.x）或虚拟组网 IP
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setManualModal(false)}
+                className="rounded-lg p-1 text-ink-400 hover:bg-chrome-100 hover:text-ink-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-4 space-y-3 text-xs">
+              <div>
+                <label className="mb-1 block font-medium text-ink-700">设备名称</label>
+                <input
+                  value={manualDraft.name}
+                  onChange={(e) => setManualDraft({ ...manualDraft, name: e.target.value })}
+                  placeholder="例如：家里游戏主机"
+                  className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-medium text-ink-700">私网 / 局域网 IP</label>
+                <input
+                  value={manualDraft.ip}
+                  onChange={(e) => setManualDraft({ ...manualDraft, ip: e.target.value })}
+                  placeholder="例如：192.168.1.50 或 10.126.126.25"
+                  className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 font-mono text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-medium text-ink-700">MAC 地址（可选，用于 WOL 唤醒）</label>
+                <input
+                  value={manualDraft.mac}
+                  onChange={(e) => setManualDraft({ ...manualDraft, mac: e.target.value })}
+                  placeholder="AA:BB:CC:DD:EE:FF"
+                  className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 font-mono text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
+                />
+              </div>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setManualModal(false)}
+                className="rounded-xl border border-chrome-300 bg-white px-4 py-2 text-xs font-medium text-ink-700 hover:bg-chrome-100"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleAddManualDevice}
+                className="rounded-xl bg-brand-600 px-4 py-2 text-xs font-semibold text-white hover:bg-brand-700"
+              >
+                保存设备
               </button>
             </div>
           </div>

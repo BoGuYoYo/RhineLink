@@ -5,6 +5,7 @@ import {
   type AppConfig,
   type DetectedTools,
   type DiagnosticsReport,
+  type EasyTierRuntimeStatus,
   type HostRuntimeInfo,
   type PendingTrustRequest,
   type Profile,
@@ -27,6 +28,7 @@ interface AppStore {
   config: AppConfig | null;
   tools: DetectedTools | null;
   tailscale: TailscaleSnapshot | null;
+  easytierStatus: EasyTierRuntimeStatus | null;
   hostInfo: HostRuntimeInfo | null;
   session: SessionSnapshot;
   transfers: TransferProgress[];
@@ -47,9 +49,11 @@ interface AppStore {
   bootstrap: () => Promise<void>;
   refreshDevices: () => Promise<void>;
   refreshHostInfo: () => Promise<void>;
+  refreshEasyTierStatus: () => Promise<void>;
   refreshTools: () => Promise<void>;
   saveConfig: (cfg: AppConfig) => Promise<boolean>;
   toggleHost: (enabled: boolean) => Promise<void>;
+  toggleEasyTier: (start: boolean) => Promise<boolean>;
   connect: (params: {
     hostIp: string;
     hostName: string;
@@ -98,11 +102,26 @@ function createDevPreviewState(): Partial<AppStore> | null {
     log_level: "info",
     hotkey: "Ctrl+Alt+Shift+R",
     onboarding_completed: true,
+    network_mode: "easytier",
+    easytier: {
+      enabled: true,
+      network_name: "rhine-home702",
+      public_nodes: ["tcp://public.easytier.top:11010"],
+      virtual_ipv4: "",
+      rpc_port: 15898,
+      latency_first: true,
+      enable_kcp_proxy: false,
+      private_mode: true,
+    },
     github_mirror: "",
     paths: {
-      tailscale: "C:\\Program Files\\Tailscale\\tailscale.exe",
-      sunshine: "C:\\Users\\Demo\\AppData\\Local\\RhineLink\\bundled-runtime\\sunshine\\sunshine.exe",
-      moonlight: "C:\\Users\\Demo\\AppData\\Local\\RhineLink\\bundled-runtime\\moonlight\\Moonlight.exe",
+      easytier:
+        "C:\\Users\\Demo\\AppData\\Local\\RhineLink\\bundled-runtime\\easytier\\easytier-core.exe",
+      tailscale: "",
+      sunshine:
+        "C:\\Users\\Demo\\AppData\\Local\\RhineLink\\bundled-runtime\\sunshine\\sunshine.exe",
+      moonlight:
+        "C:\\Users\\Demo\\AppData\\Local\\RhineLink\\bundled-runtime\\moonlight\\Moonlight.exe",
     },
     host: {
       enabled: true,
@@ -123,11 +142,12 @@ function createDevPreviewState(): Partial<AppStore> | null {
     devices: [
       {
         name: "702-25",
-        ts_ip: "100.99.15.25",
+        ts_ip: "10.126.126.25",
         mac: "AA:BB:CC:DD:EE:25",
         wol_relay: "",
         last_profile: "office",
         last_connected_at: "2026-12-05T02:00:00Z",
+        manual: false,
       },
     ],
     profile: [
@@ -215,33 +235,33 @@ function createDevPreviewState(): Partial<AppStore> | null {
   };
 
   const demoTailscale: TailscaleSnapshot = {
-    version: "1.106.4-demo",
+    version: "EasyTier 2.6.4",
     backend_state: "Running",
     logged_in: true,
     self_node: {
       id: "self-1",
       hostname: "WORKSTATION",
-      dns_name: "workstation.tailnet.ts.net",
-      ip4: "100.99.15.12",
-      os: "windows",
+      dns_name: "rhine-home702.easytier",
+      ip4: "10.126.126.12",
+      os: "easytier",
       online: true,
       is_self: true,
       last_seen: null,
       link: { kind: "direct", endpoint: "local" },
-      latency_ms: 1,
+      latency_ms: 0,
       rhinelink: null,
     },
     peers: [
       {
         id: "p1",
         hostname: "702-25",
-        dns_name: "702-25.tailnet.ts.net",
-        ip4: "100.99.15.25",
+        dns_name: "rhine-home702.easytier",
+        ip4: "10.126.126.25",
         os: "windows",
         online: true,
         is_self: false,
         last_seen: null,
-        link: { kind: "direct", endpoint: "192.168.1.25:41641" },
+        link: { kind: "direct", endpoint: "easytier/udp" },
         latency_ms: 8,
         rhinelink: {
           hostname: "702-25",
@@ -257,14 +277,14 @@ function createDevPreviewState(): Partial<AppStore> | null {
       {
         id: "p2",
         hostname: "HUAWEIMATEBOOK",
-        dns_name: "huaweimatebook.tailnet.ts.net",
-        ip4: "100.99.15.38",
+        dns_name: "rhine-home702.easytier",
+        ip4: "10.126.126.38",
         os: "windows",
         online: true,
         is_self: false,
         last_seen: null,
-        link: { kind: "relay", region: "hkg" },
-        latency_ms: 54,
+        link: { kind: "relay", region: "ET·relay(1)" },
+        latency_ms: 42,
         rhinelink: {
           hostname: "HUAWEIMATEBOOK",
           version: "0.1.0",
@@ -279,8 +299,8 @@ function createDevPreviewState(): Partial<AppStore> | null {
       {
         id: "p3",
         hostname: "S-44",
-        dns_name: "s-44.tailnet.ts.net",
-        ip4: "100.99.15.44",
+        dns_name: "rhine-home702.easytier",
+        ip4: "10.126.126.44",
         os: "windows",
         online: false,
         is_self: false,
@@ -292,9 +312,23 @@ function createDevPreviewState(): Partial<AppStore> | null {
     ],
   };
 
+  const demoEasyTierStatus: EasyTierRuntimeStatus = {
+    running: true,
+    elevated_supervisor: true,
+    version: "EasyTier 2.6.4",
+    virtual_ipv4: "10.126.126.12",
+    hostname: "WORKSTATION",
+    network_name: "rhine-home702",
+    has_secret: true,
+    nat_type: "PortRestricted",
+    peer_count: 3,
+    rpc_port: 15898,
+    last_error: null,
+  };
+
   const demoHostInfo: HostRuntimeInfo = {
     agent_running: true,
-    agent_address: "100.99.15.12:47100",
+    agent_address: "10.126.126.12:47100",
     key_id: "9f8e7d6c5b4a3210",
     public_key_b64: "demo-host-pub",
     sunshine_service: {
@@ -330,12 +364,21 @@ function createDevPreviewState(): Partial<AppStore> | null {
   };
 
   const demoTools: DetectedTools = {
+    easytier: {
+      name: "EasyTier",
+      found: true,
+      managed: true,
+      path: demoConfig.paths.easytier,
+      source: "bundled_runtime",
+      winget_id: "",
+      download_url: "https://github.com/EasyTier/EasyTier/releases",
+    },
     tailscale: {
       name: "Tailscale",
-      found: true,
+      found: false,
       managed: false,
-      path: "C:\\Program Files\\Tailscale\\tailscale.exe",
-      source: "default_path",
+      path: null,
+      source: "missing",
       winget_id: "Tailscale.Tailscale",
       download_url: "https://tailscale.com/download/windows",
     },
@@ -364,8 +407,9 @@ function createDevPreviewState(): Partial<AppStore> | null {
     config: demoConfig,
     tools: demoTools,
     tailscale: demoTailscale,
+    easytierStatus: demoEasyTierStatus,
     hostInfo: demoHostInfo,
-    selectedDeviceIp: "100.99.15.25",
+    selectedDeviceIp: "10.126.126.25",
     devicesViewMode: "detail",
   };
 }
@@ -386,6 +430,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   config: null,
   tools: null,
   tailscale: null,
+  easytierStatus: null,
   hostInfo: null,
   session: DEFAULT_SESSION,
   transfers: [],
@@ -426,18 +471,21 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return;
     }
     try {
-      const [config, tools, session, hostInfo] = await Promise.all([
-        api.getConfig(),
-        api.detectTools(),
-        api.getSessionState(),
-        api.getHostRuntimeInfo(),
-      ]);
+      const [config, tools, session, hostInfo, easytierStatus] =
+        await Promise.all([
+          api.getConfig(),
+          api.detectTools(),
+          api.getSessionState(),
+          api.getHostRuntimeInfo(),
+          api.getEasyTierStatus().catch(() => null),
+        ]);
       const shouldShowWizard = !config.onboarding_completed;
       set({
         config,
         tools,
         session,
         hostInfo,
+        easytierStatus,
         pendingTrusts: hostInfo.pending_trusts,
         showWizard: shouldShowWizard,
         initialized: true,
@@ -461,7 +509,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }));
     } catch (err) {
       set({ loadingDevices: false });
-      get().pushToast("warn", `刷新 Tailscale 设备失败: ${String(err)}`);
+      get().pushToast("warn", `刷新设备失败: ${String(err)}`);
     }
   },
 
@@ -472,6 +520,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set({ hostInfo: info, pendingTrusts: info.pending_trusts });
     } catch (err) {
       get().pushToast("error", `读取主机状态失败: ${String(err)}`);
+    }
+  },
+
+  refreshEasyTierStatus: async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const st = await api.getEasyTierStatus();
+      set({ easytierStatus: st });
+    } catch {
+      // ignore transient poll errors
     }
   },
 
@@ -515,6 +573,35 @@ export const useAppStore = create<AppStore>((set, get) => ({
       );
     } catch (err) {
       get().pushToast("error", `切换 Host 状态失败: ${String(err)}`);
+    }
+  },
+
+  toggleEasyTier: async (start) => {
+    try {
+      if (!isTauriRuntime()) {
+        set((s) => ({
+          easytierStatus: s.easytierStatus
+            ? { ...s.easytierStatus, running: start }
+            : null,
+        }));
+        get().pushToast("success", start ? "内置 EasyTier 已启动" : "内置 EasyTier 已停止");
+        return true;
+      }
+      const status = await api.toggleEasyTier(start);
+      set({ easytierStatus: status });
+      await Promise.all([get().refreshDevices(), get().refreshHostInfo()]);
+      get().pushToast(
+        "success",
+        start
+          ? `EasyTier 组网已启动${
+              status.virtual_ipv4 ? ` (${status.virtual_ipv4})` : ""
+            }`
+          : "EasyTier 组网已停止，虚拟网卡已自动清理"
+      );
+      return true;
+    } catch (err) {
+      get().pushToast("error", `切换 EasyTier 失败: ${String(err)}`);
+      return false;
     }
   },
 

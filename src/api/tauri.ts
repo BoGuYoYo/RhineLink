@@ -2,10 +2,42 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type AppRole = "host" | "client";
+export type NetworkMode = "easytier" | "tailscale" | "direct";
 export type VideoCodec = "H.264" | "HEVC" | "AV1" | "auto";
 export type DisplayMode = "fullscreen" | "borderless" | "windowed";
 export type CaptureSystemKeys = "never" | "fullscreen" | "always";
 export type AudioConfig = "stereo" | "5.1-surround" | "7.1-surround";
+
+export interface EasyTierConfig {
+  enabled: boolean;
+  network_name: string;
+  public_nodes: string[];
+  virtual_ipv4: string;
+  rpc_port: number;
+  latency_first: boolean;
+  enable_kcp_proxy: boolean;
+  private_mode: boolean;
+}
+
+export interface EasyTierRuntimeStatus {
+  running: boolean;
+  elevated_supervisor: boolean;
+  version: string | null;
+  virtual_ipv4: string | null;
+  hostname: string | null;
+  network_name: string;
+  has_secret: boolean;
+  nat_type: string;
+  peer_count: number;
+  rpc_port: number;
+  last_error: string | null;
+}
+
+export interface GeneratedEasyTierRoom {
+  network_name: string;
+  network_secret: string;
+  invite_code: string;
+}
 
 export interface Profile {
   id: string;
@@ -51,6 +83,7 @@ export interface ProfileRecommendation {
 }
 
 export interface ToolPathsConfig {
+  easytier: string;
   tailscale: string;
   sunshine: string;
   moonlight: string;
@@ -81,6 +114,7 @@ export interface SavedDevice {
   wol_relay: string;
   last_profile: string;
   last_connected_at: string | null;
+  manual?: boolean;
 }
 
 export interface TrustedPeer {
@@ -98,6 +132,8 @@ export interface AppConfig {
   log_level: string;
   hotkey: string;
   onboarding_completed: boolean;
+  network_mode: NetworkMode;
+  easytier: EasyTierConfig;
   github_mirror: string;
   paths: ToolPathsConfig;
   host: HostConfig;
@@ -125,6 +161,7 @@ export interface ToolInfo {
 }
 
 export type RuntimeComponent =
+  | "easytier"
   | "moonlight"
   | "sunshine"
   | "sunshine_msi"
@@ -170,6 +207,7 @@ export interface RuntimeDownloadProgress {
 }
 
 export interface DetectedTools {
+  easytier: ToolInfo;
   tailscale: ToolInfo;
   sunshine: ToolInfo;
   moonlight: ToolInfo;
@@ -433,6 +471,44 @@ export const api = {
     invoke<string>("apply_diagnostic_fix", { fixAction }),
   exportDiagnosticsBundle: (report: DiagnosticsReport) =>
     invoke<string>("export_diagnostics_bundle_cmd", { report }),
+
+  // EasyTier 免装组网与手动局域网设备
+  getEasyTierStatus: () => invoke<EasyTierRuntimeStatus>("get_easytier_status"),
+  generateEasyTierRoom: () =>
+    invoke<GeneratedEasyTierRoom>("generate_easytier_room_cmd"),
+  exportEasyTierInvite: () => invoke<string>("export_easytier_invite_cmd"),
+  importEasyTierInvite: (inviteCode: string) =>
+    invoke<AppConfig>("import_easytier_invite_cmd", { inviteCode }),
+  saveEasyTierConfig: (params: {
+    networkName: string;
+    networkSecret?: string;
+    publicNodes: string[];
+    virtualIpv4: string;
+    latencyFirst: boolean;
+    enableKcpProxy: boolean;
+    privateMode: boolean;
+    enabled: boolean;
+  }) =>
+    invoke<AppConfig>("save_easytier_config_cmd", {
+      networkName: params.networkName,
+      networkSecret: params.networkSecret || null,
+      publicNodes: params.publicNodes,
+      virtualIpv4: params.virtualIpv4,
+      latencyFirst: params.latencyFirst,
+      enableKcpProxy: params.enableKcpProxy,
+      privateMode: params.privateMode,
+      enabled: params.enabled,
+    }),
+  toggleEasyTier: (start: boolean) =>
+    invoke<EasyTierRuntimeStatus>("toggle_easytier_cmd", { start }),
+  addManualDevice: (name: string, ip: string, mac?: string) =>
+    invoke<AppConfig>("add_manual_device_cmd", {
+      name,
+      ip,
+      mac: mac || null,
+    }),
+  removeManualDevice: (ip: string) =>
+    invoke<AppConfig>("remove_manual_device_cmd", { ip }),
 
   onEvent: <T>(event: string, handler: (payload: T) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) {

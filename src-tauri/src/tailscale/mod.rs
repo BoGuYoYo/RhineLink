@@ -73,6 +73,20 @@ pub fn is_tailscale_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// 校验 IP 是否属于允许的私网/虚拟组网网段：
+/// - EasyTier / 局域网 RFC1918 私网（10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16）
+/// - Tailscale CGNAT（100.64.0.0/10）与 Tailscale/ULA IPv6（fc00::/7）
+/// - 本机回环（127.0.0.0/8, ::1）
+/// 严格拒绝公网 IP、云元数据/链路本地地址（169.254.0.0/16, fe80::/10）、广播与组播地址。
+pub fn is_private_or_mesh_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || is_tailscale_ipv4(v4) || v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || is_tailscale_ip(ip) || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
 /// 并发探测对端是否运行了 RhineLink Host Agent：
 /// 若提供本机 Ed25519 身份，优先调用签名 `/v1/hello-authed` 获取已验证主机状态；
 /// 未互信（401）时回退至公开最小化的 `/v1/hello`。

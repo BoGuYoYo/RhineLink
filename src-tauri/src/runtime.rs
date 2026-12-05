@@ -24,6 +24,7 @@ pub enum RuntimeComponent {
     Moonlight,
     Sunshine,
     SunshineMsi,
+    EasyTier,
     Tailscale,
 }
 
@@ -33,6 +34,7 @@ impl RuntimeComponent {
             RuntimeComponent::Moonlight => "moonlight",
             RuntimeComponent::Sunshine => "sunshine",
             RuntimeComponent::SunshineMsi => "sunshine_msi",
+            RuntimeComponent::EasyTier => "easytier",
             RuntimeComponent::Tailscale => "tailscale",
         }
     }
@@ -42,6 +44,7 @@ impl RuntimeComponent {
             RuntimeComponent::Moonlight => "Moonlight 便携客户端",
             RuntimeComponent::Sunshine => "Sunshine 便携被控端",
             RuntimeComponent::SunshineMsi => "Sunshine 系统服务版 (含手柄驱动)",
+            RuntimeComponent::EasyTier => "EasyTier 绿色免装 P2P 组网",
             RuntimeComponent::Tailscale => "Tailscale 组网客户端",
         }
     }
@@ -50,6 +53,7 @@ impl RuntimeComponent {
         match self {
             RuntimeComponent::Moonlight => "moonlight",
             RuntimeComponent::Sunshine | RuntimeComponent::SunshineMsi => "sunshine",
+            RuntimeComponent::EasyTier => "easytier",
             RuntimeComponent::Tailscale => "tailscale",
         }
     }
@@ -126,6 +130,7 @@ pub fn managed_component_dir(component: RuntimeComponent) -> PathBuf {
         RuntimeComponent::Sunshine | RuntimeComponent::SunshineMsi => {
             runtime_root_dir().join("sunshine")
         }
+        RuntimeComponent::EasyTier => runtime_root_dir().join("easytier"),
         RuntimeComponent::Tailscale => runtime_root_dir().join("tailscale"),
     }
 }
@@ -150,6 +155,7 @@ pub fn bundled_component_dir(component: RuntimeComponent) -> Option<PathBuf> {
     let sub = match component {
         RuntimeComponent::Moonlight => root.join("moonlight"),
         RuntimeComponent::Sunshine | RuntimeComponent::SunshineMsi => root.join("sunshine"),
+        RuntimeComponent::EasyTier => root.join("easytier"),
         RuntimeComponent::Tailscale => root.join("installers"),
     };
     if sub.is_dir() { Some(sub) } else { None }
@@ -178,6 +184,7 @@ pub fn find_bundled_executable_in(bundle_root: &Path, component: RuntimeComponen
     let dir = match component {
         RuntimeComponent::Moonlight => bundle_root.join("moonlight"),
         RuntimeComponent::Sunshine | RuntimeComponent::SunshineMsi => bundle_root.join("sunshine"),
+        RuntimeComponent::EasyTier => bundle_root.join("easytier"),
         RuntimeComponent::Tailscale => return None,
     };
     if !dir.is_dir() {
@@ -192,6 +199,7 @@ pub fn find_bundled_executable_in(bundle_root: &Path, component: RuntimeComponen
     }
     let exe_names: &[&str] = match component {
         RuntimeComponent::Moonlight => &["Moonlight.exe"],
+        RuntimeComponent::EasyTier => &["easytier-core.exe"],
         _ => &["sunshine.exe", "Sunshine.exe"],
     };
     find_exe_recursive(&dir, exe_names, 2)
@@ -319,6 +327,7 @@ pub fn find_managed_executable(component: RuntimeComponent) -> Option<PathBuf> {
         RuntimeComponent::Sunshine | RuntimeComponent::SunshineMsi => {
             &["sunshine.exe", "Sunshine.exe"]
         }
+        RuntimeComponent::EasyTier => &["easytier-core.exe"],
         RuntimeComponent::Tailscale => &["tailscale.exe"],
     };
     find_exe_recursive(&dir, exe_names, 2)
@@ -421,6 +430,30 @@ fn parse_sha256_digest(digest: Option<&str>) -> Option<String> {
     } else {
         None
     }
+}
+
+pub fn parse_easytier_release_json(json_str: &str) -> AppResult<ReleaseAssetSpec> {
+    let rel: GhRelease = serde_json::from_str(json_str)
+        .map_err(|e| AppError::Other(format!("解析 EasyTier Release JSON 失败: {e}")))?;
+    let asset = rel
+        .assets
+        .into_iter()
+        .find(|a| {
+            let l = a.name.to_ascii_lowercase();
+            l.contains("windows") && l.contains("x86_64") && l.ends_with(".zip") && !l.contains("gui")
+        })
+        .ok_or_else(|| {
+            AppError::NotFound("未在 EasyTier 最新版本中找到 windows-x86_64 便携 ZIP".to_string())
+        })?;
+
+    Ok(ReleaseAssetSpec {
+        component: RuntimeComponent::EasyTier,
+        version: rel.tag_name,
+        asset_name: asset.name,
+        download_url: asset.browser_download_url,
+        size_bytes: Some(asset.size),
+        expected_sha256: parse_sha256_digest(asset.digest.as_deref()),
+    })
 }
 
 pub fn parse_moonlight_release_json(json_str: &str) -> AppResult<ReleaseAssetSpec> {
@@ -631,6 +664,20 @@ pub async fn resolve_latest_release(
                 matches!(component, RuntimeComponent::SunshineMsi),
             )?
         }
+        RuntimeComponent::EasyTier => {
+            let resp = http
+                .get("https://api.github.com/repos/EasyTier/EasyTier/releases/latest")
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                return Err(AppError::Other(format!(
+                    "查询 EasyTier 最新版本失败: HTTP {}",
+                    resp.status()
+                )));
+            }
+            parse_easytier_release_json(&resp.text().await?)?
+        }
         RuntimeComponent::Tailscale => {
             let resp = http
                 .get("https://pkgs.tailscale.com/stable/?mode=json")
@@ -672,6 +719,7 @@ pub async fn resolve_latest_release(
 /// 列出本地托管与内置离线状态，并可选向官方源检查最新版本
 pub async fn list_runtime_statuses(check_remote: bool) -> Vec<RuntimeComponentStatus> {
     let components = [
+        RuntimeComponent::EasyTier,
         RuntimeComponent::Moonlight,
         RuntimeComponent::Sunshine,
         RuntimeComponent::Tailscale,
@@ -1198,7 +1246,7 @@ pub async fn install_managed_component(
     };
 
     match component {
-        RuntimeComponent::Moonlight | RuntimeComponent::Sunshine => {
+        RuntimeComponent::Moonlight | RuntimeComponent::Sunshine | RuntimeComponent::EasyTier => {
             emit_progress(
                 app,
                 RuntimeDownloadProgress {
@@ -1239,6 +1287,7 @@ pub async fn install_managed_component(
             // 解压后先验证主程序存在于 stage 目录中，再执行原子替换（防止空包毁掉旧版）
             let exe_names: &[&str] = match component {
                 RuntimeComponent::Moonlight => &["Moonlight.exe"],
+                RuntimeComponent::EasyTier => &["easytier-core.exe"],
                 _ => &["sunshine.exe", "Sunshine.exe"],
             };
             let staged_exe = match find_exe_recursive(&stage_dir, exe_names, 2) {

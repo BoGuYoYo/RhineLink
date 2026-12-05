@@ -15,6 +15,17 @@ fn main() {
         return;
     }
 
+    // EasyTier 虚拟网卡提权托管入口：rhinelink.exe --elevated-easytier-pipe \\.\pipe\rhinelink-et-... <token>
+    if args.len() >= 4 && args[1] == "--elevated-easytier-pipe" {
+        let _guard = rhinelink_lib::logging::init_logging("info");
+        if let Err(e) = rhinelink_lib::easytier::runner::run_elevated_easytier_supervisor(&args[2], &args[3]) {
+            tracing::error!("Elevated EasyTier supervisor failed: {e}");
+            eprintln!("Elevated EasyTier supervisor failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // Sunshine prep-cmd hook 入口：rhinelink.exe hook enter <office|game|headless> | hook leave
     if args.len() >= 3 && args[1] == "hook" {
         let _guard = rhinelink_lib::logging::init_logging("info");

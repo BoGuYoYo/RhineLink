@@ -15,7 +15,7 @@ use crate::sunshine::api::SunshineClient;
 use crate::sunshine::conf::validate_conf_value;
 use crate::sunshine::installer::query_sunshine_service;
 use crate::sunshine::load_sunshine_password;
-use crate::tailscale::{is_tailscale_ip, AgentHelloInfo};
+use crate::tailscale::{is_private_or_mesh_ip, AgentHelloInfo};
 use crate::transfer::{
     handle_chunk_upload, resolve_safe_download_path, ChunkUploadMeta, CHUNK_SIZE_BYTES,
     MAX_FILE_BYTES,
@@ -117,18 +117,18 @@ pub fn build_router(state: AgentState) -> Router {
         .with_state(state)
 }
 
-/// 网络层安全守卫：拒绝非 Tailscale 100.64.0.0/10（及本机回环调试）来源
+/// 网络层安全守卫：拒绝非私网/虚拟组网网段（EasyTier/LAN/Tailscale/回环）来源
 async fn tailscale_ip_guard(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
     let ip = addr.ip();
-    if !is_tailscale_ip(ip) && !ip.is_loopback() {
-        tracing::warn!("拒绝非 Tailscale 网段访问 Agent: {ip}");
+    if !is_private_or_mesh_ip(ip) {
+        tracing::warn!("拒绝非私网/组网网段访问 Agent: {ip}");
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "仅允许 Tailscale 内网设备访问" })),
+            Json(serde_json::json!({ "error": "仅允许私网或虚拟组网内设备访问" })),
         )
             .into_response();
     }

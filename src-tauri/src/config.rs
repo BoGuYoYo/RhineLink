@@ -13,10 +13,59 @@ pub enum AppRole {
     Client,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkMode {
+    Easytier,
+    Tailscale,
+    Direct,
+}
+
+impl Default for NetworkMode {
+    fn default() -> Self {
+        NetworkMode::Easytier
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EasyTierConfig {
+    pub enabled: bool,
+    pub network_name: String,
+    /// 公共发现/中继节点列表（支持官方公共节点或用户自建节点）
+    pub public_nodes: Vec<String>,
+    /// 空字符串表示自动 DHCP（默认 10.126.126.x/24），或手动指定如 "10.126.126.10/24"
+    pub virtual_ipv4: String,
+    pub rpc_port: u16,
+    pub latency_first: bool,
+    pub enable_kcp_proxy: bool,
+    pub private_mode: bool,
+}
+
+impl Default for EasyTierConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            network_name: String::new(),
+            public_nodes: vec!["tcp://public.easytier.top:11010".to_string()],
+            virtual_ipv4: String::new(),
+            rpc_port: 15898,
+            latency_first: true,
+            enable_kcp_proxy: false,
+            private_mode: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ToolPathsConfig {
+    #[serde(default)]
+    pub easytier: String,
+    #[serde(default)]
     pub tailscale: String,
+    #[serde(default)]
     pub sunshine: String,
+    #[serde(default)]
     pub moonlight: String,
 }
 
@@ -94,6 +143,9 @@ pub struct SavedDevice {
     pub last_profile: String,
     #[serde(default)]
     pub last_connected_at: Option<String>,
+    /// 是否由用户手动添加（局域网/IPv6/已有内网直连设备，无需 Tailscale 或 EasyTier）
+    #[serde(default)]
+    pub manual: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +172,12 @@ pub struct AppConfig {
     pub hotkey: String,
     #[serde(default)]
     pub onboarding_completed: bool,
+    /// 组网引擎模式："easytier"（默认免安装绿色内置）| "tailscale" | "direct"（纯局域网/直连）
+    #[serde(default)]
+    pub network_mode: NetworkMode,
+    /// 内置 EasyTier 绿色组网配置（房间密钥经 DPAPI 单独加密落盘，绝不以明文存入 config.toml）
+    #[serde(default)]
+    pub easytier: EasyTierConfig,
     /// 可选的 GitHub Releases 下载加速镜像前缀（仅允许 HTTPS，下载后仍按官方 SHA-256 严格校验）
     #[serde(default)]
     pub github_mirror: String,
@@ -184,6 +242,8 @@ impl Default for AppConfig {
             log_level: default_log_level(),
             hotkey: default_hotkey(),
             onboarding_completed: false,
+            network_mode: NetworkMode::default(),
+            easytier: EasyTierConfig::default(),
             github_mirror: String::new(),
             paths: ToolPathsConfig::default(),
             host: HostConfig::default(),
@@ -431,6 +491,7 @@ mod tests {
             wol_relay: "nas".to_string(),
             last_profile: "game".to_string(),
             last_connected_at: None,
+            manual: false,
         });
 
         save_config_at(&cfg_file, &cfg).expect("save config");
@@ -483,6 +544,7 @@ mod tests {
             wol_relay: String::new(),
             last_profile: "office".to_string(),
             last_connected_at: None,
+            manual: false,
         });
         cfg.upsert_device(SavedDevice {
             name: "Second".to_string(),
@@ -491,6 +553,7 @@ mod tests {
             wol_relay: String::new(),
             last_profile: "game".to_string(),
             last_connected_at: None,
+            manual: false,
         });
         assert_eq!(cfg.devices[0].name, "Second");
         cfg.upsert_device(SavedDevice {
@@ -500,6 +563,7 @@ mod tests {
             wol_relay: String::new(),
             last_profile: "office".to_string(),
             last_connected_at: None,
+            manual: false,
         });
         assert_eq!(cfg.devices.len(), 2);
         assert_eq!(cfg.devices[0].name, "First-Updated");

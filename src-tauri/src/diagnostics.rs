@@ -1,7 +1,7 @@
-use crate::config::{app_data_dir, log_dir, AppConfig};
+use crate::config::{app_data_dir, log_dir, AppConfig, NetworkMode};
 use crate::display::{detect_gpus, detect_primary_gpu, is_virtual_adapter_name};
 use crate::error::{AppError, AppResult};
-use crate::paths::{detect_all_tools, sunshine_config_dir};
+use crate::paths::{detect_all_tools, easytier_cli_for_core, sunshine_config_dir};
 use crate::secrets::system32_exe;
 use crate::sunshine::conf::read_sunshine_conf;
 use crate::sunshine::installer::{has_windows_sunshine_service, query_sunshine_service};
@@ -60,156 +60,310 @@ pub async fn run_full_diagnostics(
         .await
         .unwrap_or_else(|_| detect_all_tools(&cfg.paths));
 
-    // 1. Tailscale 登录与版本
-    if let Some(ts_path) = &tools.tailscale.path {
-        let ts_p = PathBuf::from(ts_path);
-        match fetch_status(&ts_p).await {
-            Ok(snap) if snap.logged_in => {
-                let self_ip = snap
-                    .self_node
-                    .as_ref()
-                    .map(|n| n.ip4.as_str())
-                    .unwrap_or("未知");
-                items.push(DiagItem {
-                    id: "tailscale_status".to_string(),
-                    title: "Tailscale 组网状态".to_string(),
-                    severity: DiagSeverity::Ok,
-                    summary: format!("已登录并运行（IP: {self_ip}，版本 {}）", snap.version),
-                    detail: format!(
-                        "在线节点数: {}（不含本机）",
-                        snap.peers.iter().filter(|p| p.online).count()
-                    ),
-                    fix_action: None,
-                    fix_label: None,
-                });
-            }
-            Ok(snap) => {
-                items.push(DiagItem {
-                    id: "tailscale_status".to_string(),
-                    title: "Tailscale 组网状态".to_string(),
-                    severity: DiagSeverity::Error,
-                    summary: format!("Tailscale 未登录（状态: {}）", snap.backend_state),
-                    detail: "请打开 Tailscale 客户端完成登录后再使用 RhineLink。".to_string(),
-                    fix_action: None,
-                    fix_label: None,
-                });
-            }
-            Err(e) => {
-                items.push(DiagItem {
-                    id: "tailscale_status".to_string(),
-                    title: "Tailscale 组网状态".to_string(),
-                    severity: DiagSeverity::Error,
-                    summary: "无法查询 Tailscale 状态".to_string(),
-                    detail: e.to_string(),
-                    fix_action: None,
-                    fix_label: None,
-                });
-            }
-        }
-
-        // 2. UDP 可达性与 NAT 类型 (netcheck)
-        match run_netcheck(&ts_p).await {
-            Ok(nc) => {
-                let (sev, summary) = if nc.udp && nc.mapping_varies_by_dest_ip != Some(true) {
-                    (
-                        DiagSeverity::Ok,
-                        format!(
-                            "UDP 可达（容易直连），最近 DERP: {}",
-                            nc.nearest_derp.as_deref().unwrap_or("未知")
-                        ),
+    // 1-3. 按当前组网模式诊断网络层（EasyTier 绿色内置 / Direct 局域网 / Tailscale）
+    match cfg.network_mode {
+        NetworkMode::Easytier => {
+            if let Some(core_path) = &tools.easytier.path {
+                let core_p = PathBuf::from(core_path);
+                let cli_p = easytier_cli_for_core(&core_p);
+                let wintun_ok = core_p
+                    .parent()
+                    .map(|d| d.join("wintun.dll").is_file() && d.join("Packet.dll").is_file())
+                    .unwrap_or(false);
+                if !wintun_ok {
+                    items.push(DiagItem {
+                        id: "easytier_runtime".to_string(),
+                        title: "EasyTier 绿色运行环境".to_string(),
+                        severity: DiagSeverity::Error,
+                        summary: "缺少 wintun.dll 或 Packet.dll 依赖".to_string(),
+                        detail: format!("核心路径: {core_path}"),
+                        fix_action: None,
+                        fix_label: None,
+                    });
+                } else if let Some(cli) = cli_p {
+                    match crate::easytier::status::fetch_status(
+                        &cli,
+                        cfg.easytier.rpc_port,
+                        &cfg.easytier.network_name,
                     )
-                } else if nc.udp {
-                    (
-                        DiagSeverity::Warn,
-                        format!(
-                            "UDP 可达但存在对称 NAT（部分环境可能回退 DERP），最近 DERP: {}",
-                            nc.nearest_derp.as_deref().unwrap_or("未知")
-                        ),
-                    )
-                } else {
-                    (
-                        DiagSeverity::Error,
-                        "UDP 被阻断，流量将强制走 DERP 中继（游戏延迟高）".to_string(),
-                    )
-                };
-                items.push(DiagItem {
-                    id: "udp_netcheck".to_string(),
-                    title: "UDP 穿透与 NAT 质量".to_string(),
-                    severity: sev,
-                    summary,
-                    detail: format!(
-                        "UDP={}, IPv4={}, IPv6={}, MappingVaries={:?}",
-                        nc.udp, nc.ipv4, nc.ipv6, nc.mapping_varies_by_dest_ip
-                    ),
-                    fix_action: None,
-                    fix_label: None,
-                });
-            }
-            Err(e) => {
-                items.push(DiagItem {
-                    id: "udp_netcheck".to_string(),
-                    title: "UDP 穿透与 NAT 质量".to_string(),
-                    severity: DiagSeverity::Warn,
-                    summary: "netcheck 执行失败".to_string(),
-                    detail: e.to_string(),
-                    fix_action: None,
-                    fix_label: None,
-                });
-            }
-        }
-
-        // 3. 到目标设备的实时链路
-        if let Some(ip) = target_ip {
-            if !ip.trim().is_empty() {
-                match ping_peer(&ts_p, ip, 3).await {
-                    Ok(pr) => {
-                        let (sev, summary) = match (&pr.link, pr.latency_ms) {
-                            (crate::tailscale::LinkKind::Direct { endpoint }, Some(ms)) => (
-                                DiagSeverity::Ok,
-                                format!("直连 {ip} ({endpoint})，延迟 {ms}ms"),
-                            ),
-                            (crate::tailscale::LinkKind::Relay { region }, Some(ms)) => (
-                                DiagSeverity::Warn,
-                                format!(
-                                    "经 DERP({region}) 中继连接 {ip}，延迟 {ms}ms（游戏体验受限）"
+                    .await
+                    {
+                        Ok((snap, nat)) if snap.logged_in => {
+                            let self_ip = snap
+                                .self_node
+                                .as_ref()
+                                .map(|n| n.ip4.as_str())
+                                .unwrap_or("未知");
+                            items.push(DiagItem {
+                                id: "easytier_status".to_string(),
+                                title: "EasyTier 免装组网状态".to_string(),
+                                severity: DiagSeverity::Ok,
+                                summary: format!(
+                                    "已加入房间「{}」（虚拟 IP: {self_ip}，{}）",
+                                    cfg.easytier.network_name, snap.version
                                 ),
-                            ),
-                            _ => (DiagSeverity::Error, format!("无法 ping 通目标 {ip}")),
-                        };
+                                detail: format!(
+                                    "在线对端: {} 台 · 公共节点: {}",
+                                    snap.peers.len(),
+                                    cfg.easytier.public_nodes.join(", ")
+                                ),
+                                fix_action: None,
+                                fix_label: None,
+                            });
+
+                            let nat_sev = if nat.eq_ignore_ascii_case("Symmetric")
+                                || nat.eq_ignore_ascii_case("SymUdpFirewall")
+                            {
+                                DiagSeverity::Warn
+                            } else {
+                                DiagSeverity::Ok
+                            };
+                            items.push(DiagItem {
+                                id: "udp_netcheck".to_string(),
+                                title: "NAT 类型与 P2P 穿透质量".to_string(),
+                                severity: nat_sev,
+                                summary: format!("当前检测到 UDP NAT 类型: {nat}"),
+                                detail: if nat.eq_ignore_ascii_case("Symmetric") {
+                                    "对称型 NAT 跨公网可能回退公共中继，建议确认路由器开启 UPnP 或使用自建低延迟中继。".to_string()
+                                } else {
+                                    "支持直连打洞，双端连通后会自动优先切换 P2P 通道。".to_string()
+                                },
+                                fix_action: None,
+                                fix_label: None,
+                            });
+
+                            if let Some(ip) = target_ip.filter(|s| !s.trim().is_empty()) {
+                                match crate::easytier::status::ping_peer(
+                                    &cli,
+                                    cfg.easytier.rpc_port,
+                                    ip,
+                                    &cfg.easytier.network_name,
+                                )
+                                .await
+                                {
+                                    Ok(pr) => {
+                                        let (sev, summary) = match (&pr.link, pr.latency_ms) {
+                                            (crate::tailscale::LinkKind::Direct { endpoint }, Some(ms)) => {
+                                                (DiagSeverity::Ok, format!("EasyTier P2P 直连 {ip} ({endpoint})，延迟 {ms}ms"))
+                                            }
+                                            (crate::tailscale::LinkKind::Relay { region }, Some(ms)) => {
+                                                (DiagSeverity::Warn, format!("经中继 ({region}) 到达 {ip}，延迟 {ms}ms"))
+                                            }
+                                            _ => (DiagSeverity::Warn, format!("目标 {ip} 当前暂未测量到实时延迟")),
+                                        };
+                                        items.push(DiagItem {
+                                            id: "target_link".to_string(),
+                                            title: format!("目标链路 ({ip})"),
+                                            severity: sev,
+                                            summary,
+                                            detail: pr.raw_output,
+                                            fix_action: None,
+                                            fix_label: None,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        items.push(DiagItem {
+                                            id: "target_link".to_string(),
+                                            title: format!("目标链路 ({ip})"),
+                                            severity: DiagSeverity::Warn,
+                                            summary: "未在 EasyTier 组网中查到目标节点".to_string(),
+                                            detail: e.to_string(),
+                                            fix_action: None,
+                                            fix_label: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            items.push(DiagItem {
+                                id: "easytier_status".to_string(),
+                                title: "EasyTier 免装组网状态".to_string(),
+                                severity: DiagSeverity::Warn,
+                                summary: "内置 EasyTier 尚未启动或尚未连接房间".to_string(),
+                                detail: "请在首页或设置页填写/粘贴组网房间口令并点击「启动组网」（单次 UAC 授权即可建立虚拟网卡，退出软件自动销毁）。".to_string(),
+                                fix_action: None,
+                                fix_label: None,
+                            });
+                        }
+                    }
+                }
+            } else {
+                items.push(DiagItem {
+                    id: "easytier_status".to_string(),
+                    title: "EasyTier 绿色运行环境".to_string(),
+                    severity: DiagSeverity::Error,
+                    summary: "未找到内置 EasyTier 运行时".to_string(),
+                    detail: "请前往「设置 -> 内置运行环境」一键下载并校验 EasyTier 绿色组件。".to_string(),
+                    fix_action: None,
+                    fix_label: None,
+                });
+            }
+        }
+        NetworkMode::Direct => {
+            items.push(DiagItem {
+                id: "direct_network".to_string(),
+                title: "局域网 / 直连模式".to_string(),
+                severity: DiagSeverity::Ok,
+                summary: "当前运行在零驱动局域网直连模式（无需 Tailscale 或 EasyTier）".to_string(),
+                detail: "可在「全部设备」中手动添加同局域网或已有私网的被控端 IP。".to_string(),
+                fix_action: None,
+                fix_label: None,
+            });
+        }
+        NetworkMode::Tailscale => {
+            // 1. Tailscale 登录与版本
+            if let Some(ts_path) = &tools.tailscale.path {
+                let ts_p = PathBuf::from(ts_path);
+                match fetch_status(&ts_p).await {
+                    Ok(snap) if snap.logged_in => {
+                        let self_ip = snap
+                            .self_node
+                            .as_ref()
+                            .map(|n| n.ip4.as_str())
+                            .unwrap_or("未知");
                         items.push(DiagItem {
-                            id: "target_link".to_string(),
-                            title: format!("目标链路 ({ip})"),
-                            severity: sev,
-                            summary,
-                            detail: pr.raw_output,
+                            id: "tailscale_status".to_string(),
+                            title: "Tailscale 组网状态".to_string(),
+                            severity: DiagSeverity::Ok,
+                            summary: format!("已登录并运行（IP: {self_ip}，版本 {}）", snap.version),
+                            detail: format!(
+                                "在线节点数: {}（不含本机）",
+                                snap.peers.iter().filter(|p| p.online).count()
+                            ),
+                            fix_action: None,
+                            fix_label: None,
+                        });
+                    }
+                    Ok(snap) => {
+                        items.push(DiagItem {
+                            id: "tailscale_status".to_string(),
+                            title: "Tailscale 组网状态".to_string(),
+                            severity: DiagSeverity::Error,
+                            summary: format!("Tailscale 未登录（状态: {}）", snap.backend_state),
+                            detail: "请打开 Tailscale 客户端完成登录后再使用 RhineLink。".to_string(),
                             fix_action: None,
                             fix_label: None,
                         });
                     }
                     Err(e) => {
                         items.push(DiagItem {
-                            id: "target_link".to_string(),
-                            title: format!("目标链路 ({ip})"),
+                            id: "tailscale_status".to_string(),
+                            title: "Tailscale 组网状态".to_string(),
                             severity: DiagSeverity::Error,
-                            summary: "目标测速失败".to_string(),
+                            summary: "无法查询 Tailscale 状态".to_string(),
                             detail: e.to_string(),
                             fix_action: None,
                             fix_label: None,
                         });
                     }
                 }
+
+                // 2. UDP 可达性与 NAT 类型 (netcheck)
+                match run_netcheck(&ts_p).await {
+                    Ok(nc) => {
+                        let (sev, summary) = if nc.udp && nc.mapping_varies_by_dest_ip != Some(true) {
+                            (
+                                DiagSeverity::Ok,
+                                format!(
+                                    "UDP 可达（容易直连），最近 DERP: {}",
+                                    nc.nearest_derp.as_deref().unwrap_or("未知")
+                                ),
+                            )
+                        } else if nc.udp {
+                            (
+                                DiagSeverity::Warn,
+                                format!(
+                                    "UDP 可达但存在对称 NAT（部分环境可能回退 DERP），最近 DERP: {}",
+                                    nc.nearest_derp.as_deref().unwrap_or("未知")
+                                ),
+                            )
+                        } else {
+                            (
+                                DiagSeverity::Error,
+                                "UDP 被阻断，流量将强制走 DERP 中继（游戏延迟高）".to_string(),
+                            )
+                        };
+                        items.push(DiagItem {
+                            id: "udp_netcheck".to_string(),
+                            title: "UDP 穿透与 NAT 质量".to_string(),
+                            severity: sev,
+                            summary,
+                            detail: format!(
+                                "UDP={}, IPv4={}, IPv6={}, MappingVaries={:?}",
+                                nc.udp, nc.ipv4, nc.ipv6, nc.mapping_varies_by_dest_ip
+                            ),
+                            fix_action: None,
+                            fix_label: None,
+                        });
+                    }
+                    Err(e) => {
+                        items.push(DiagItem {
+                            id: "udp_netcheck".to_string(),
+                            title: "UDP 穿透与 NAT 质量".to_string(),
+                            severity: DiagSeverity::Warn,
+                            summary: "netcheck 执行失败".to_string(),
+                            detail: e.to_string(),
+                            fix_action: None,
+                            fix_label: None,
+                        });
+                    }
+                }
+
+                // 3. 到目标设备的实时链路
+                if let Some(ip) = target_ip {
+                    if !ip.trim().is_empty() {
+                        match ping_peer(&ts_p, ip, 3).await {
+                            Ok(pr) => {
+                                let (sev, summary) = match (&pr.link, pr.latency_ms) {
+                                    (crate::tailscale::LinkKind::Direct { endpoint }, Some(ms)) => (
+                                        DiagSeverity::Ok,
+                                        format!("直连 {ip} ({endpoint})，延迟 {ms}ms"),
+                                    ),
+                                    (crate::tailscale::LinkKind::Relay { region }, Some(ms)) => (
+                                        DiagSeverity::Warn,
+                                        format!(
+                                            "经 DERP({region}) 中继连接 {ip}，延迟 {ms}ms（游戏体验受限）"
+                                        ),
+                                    ),
+                                    _ => (DiagSeverity::Error, format!("无法 ping 通目标 {ip}")),
+                                };
+                                items.push(DiagItem {
+                                    id: "target_link".to_string(),
+                                    title: format!("目标链路 ({ip})"),
+                                    severity: sev,
+                                    summary,
+                                    detail: pr.raw_output,
+                                    fix_action: None,
+                                    fix_label: None,
+                                });
+                            }
+                            Err(e) => {
+                                items.push(DiagItem {
+                                    id: "target_link".to_string(),
+                                    title: format!("目标链路 ({ip})"),
+                                    severity: DiagSeverity::Error,
+                                    summary: "目标测速失败".to_string(),
+                                    detail: e.to_string(),
+                                    fix_action: None,
+                                    fix_label: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            } else {
+                items.push(DiagItem {
+                    id: "tailscale_status".to_string(),
+                    title: "Tailscale 安装检测".to_string(),
+                    severity: DiagSeverity::Error,
+                    summary: "未检测到 Tailscale".to_string(),
+                    detail: "请安装 Tailscale 或在设置中切换为「EasyTier 内置绿色版」。".to_string(),
+                    fix_action: Some("install_tailscale".to_string()),
+                    fix_label: Some("通过 winget 安装 Tailscale".to_string()),
+                });
             }
         }
-    } else {
-        items.push(DiagItem {
-            id: "tailscale_status".to_string(),
-            title: "Tailscale 安装检测".to_string(),
-            severity: DiagSeverity::Error,
-            summary: "未检测到 Tailscale".to_string(),
-            detail: "请先安装并登录 Tailscale。".to_string(),
-            fix_action: Some("install_tailscale".to_string()),
-            fix_label: Some("通过 winget 安装 Tailscale".to_string()),
-        });
     }
 
     // 4-9. 将同步硬件/服务/端口/进程扫描整体移入 spawn_blocking，不阻塞 Tokio 异步线程
@@ -560,6 +714,10 @@ pub async fn export_diagnostics_zip(
         if !sanitized.github_mirror.is_empty() {
             sanitized.github_mirror = "<REDACTED_URL>".to_string();
         }
+        if !sanitized.easytier.network_name.is_empty() {
+            sanitized.easytier.network_name = "<REDACTED_ROOM>".to_string();
+        }
+        sanitized.easytier.public_nodes = vec!["<REDACTED_NODES>".to_string()];
 
         zip.start_file("config.sanitized.toml", opts)
             .map_err(|e| AppError::Other(e.to_string()))?;

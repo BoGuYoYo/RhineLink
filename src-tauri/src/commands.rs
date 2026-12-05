@@ -5,17 +5,23 @@ use crate::agent::routes::{
 use crate::agent::server::AgentServerController;
 use crate::client::agent_client::{validate_agent_host_ip, AgentClient, TrustInitResponse};
 use crate::clipboard::ClipboardSyncHandle;
-use crate::config::{save_config, AppConfig, SavedDevice};
+use crate::config::{save_config, AppConfig, NetworkMode, SavedDevice};
 use crate::diagnostics::{export_diagnostics_zip, run_full_diagnostics, DiagnosticsReport};
 use crate::display::{
     detect_gpus, detect_primary_gpu, enumerate_displays, DisplayInfo, GpuAdapterInfo,
+};
+use crate::easytier::runner::ManagedEasyTierRunner;
+use crate::easytier::{
+    decode_invite_code, encode_invite_code, generate_random_room, has_network_secret,
+    load_network_secret, save_network_secret, validate_network_name, validate_peer_uri,
+    validate_virtual_ipv4_opt, EasyTierInvitePayload, EasyTierRuntimeStatus, DEFAULT_PUBLIC_NODE,
 };
 use crate::elevate::{run_or_elevate, ElevatedTask};
 use crate::error::{AppError, AppResult};
 use crate::moonlight::session::{SessionManager, SessionSnapshot, SessionState};
 use crate::paths::{
-    detect_all_tools, normalize_path_for_cmp, sunshine_config_dir, validate_configured_tool_path,
-    DetectedTools,
+    detect_all_tools, easytier_cli_for_core, normalize_path_for_cmp, sunshine_config_dir,
+    validate_configured_tool_path, DetectedTools,
 };
 use crate::profiles::{recommend_for_link, Profile, ProfileOverrides, ProfileRecommendation};
 use crate::runtime::{
@@ -33,7 +39,7 @@ use crate::sunshine::installer::{
 use crate::sunshine::load_sunshine_password;
 use crate::tailscale::ping::{ping_peer, PingResult};
 use crate::tailscale::status::fetch_status;
-use crate::tailscale::{probe_agent, TailscaleSnapshot};
+use crate::tailscale::{probe_agent, LinkKind, TailscaleSnapshot, TsPeer};
 use crate::transfer::{send_file_to_host, TransferProgress};
 use crate::wol::{get_primary_mac_address, send_wol_packet};
 use chrono::Utc;
@@ -52,6 +58,7 @@ pub struct AppRuntimeState {
     pub session: Arc<SessionManager>,
     pub clipboard: Arc<ClipboardSyncHandle>,
     pub managed_sunshine: Arc<ManagedSunshineRunner>,
+    pub managed_easytier: Arc<ManagedEasyTierRunner>,
     pub last_tailscale: Arc<RwLock<Option<TailscaleSnapshot>>>,
 }
 
@@ -80,12 +87,35 @@ pub fn update_config(
     mut new_config: AppConfig,
 ) -> AppResult<AppConfig> {
     // 严格校验用户可配置的程序路径与参数，防止向配置注入任意二进制或恶意参数
+    new_config.paths.easytier =
+        validate_configured_tool_path(&new_config.paths.easytier, "easytier-core.exe")?;
     new_config.paths.tailscale =
         validate_configured_tool_path(&new_config.paths.tailscale, "tailscale.exe")?;
     new_config.paths.sunshine =
         validate_configured_tool_path(&new_config.paths.sunshine, "sunshine.exe")?;
     new_config.paths.moonlight =
         validate_configured_tool_path(&new_config.paths.moonlight, "Moonlight.exe")?;
+
+    if !new_config.easytier.network_name.trim().is_empty() {
+        validate_network_name(&new_config.easytier.network_name)?;
+    }
+    validate_virtual_ipv4_opt(&new_config.easytier.virtual_ipv4)?;
+    let mut clean_nodes = Vec::new();
+    for node in &new_config.easytier.public_nodes {
+        if !node.trim().is_empty() {
+            clean_nodes.push(validate_peer_uri(node)?);
+        }
+    }
+    new_config.easytier.public_nodes = if clean_nodes.is_empty() {
+        vec![DEFAULT_PUBLIC_NODE.to_string()]
+    } else {
+        clean_nodes
+    };
+    if new_config.easytier.rpc_port < 1024 {
+        return Err(AppError::InvalidInput(
+            "EasyTier RPC 端口必须 >= 1024".to_string(),
+        ));
+    }
 
     let suser = new_config.host.sunshine_user.trim().to_string();
     if suser.is_empty()
@@ -130,6 +160,12 @@ pub async fn detect_tools(state: State<'_, AppRuntimeState>) -> AppResult<Detect
     let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
     let mut next = cfg.clone();
     let mut changed = false;
+    if next.paths.easytier.is_empty() {
+        if let Some(p) = &detected.easytier.path {
+            next.paths.easytier = p.clone();
+            changed = true;
+        }
+    }
     if next.paths.tailscale.is_empty() {
         if let Some(p) = &detected.tailscale.path {
             next.paths.tailscale = p.clone();
@@ -199,6 +235,9 @@ pub async fn install_runtime_component_cmd(
     ) {
         state.managed_sunshine.stop();
     }
+    if matches!(component, RuntimeComponent::EasyTier) {
+        state.managed_easytier.stop();
+    }
     if matches!(component, RuntimeComponent::Moonlight)
         && state.session.current().state != SessionState::Idle
     {
@@ -234,6 +273,11 @@ pub async fn install_runtime_component_cmd(
                 if let Some(p) = det.sunshine.path {
                     next_cfg.paths.sunshine = p;
                 }
+            }
+        }
+        RuntimeComponent::EasyTier => {
+            if let Some(p) = find_managed_executable(RuntimeComponent::EasyTier) {
+                next_cfg.paths.easytier = p.to_string_lossy().to_string();
             }
         }
         RuntimeComponent::Tailscale => {
@@ -337,17 +381,39 @@ pub async fn install_all_missing_runtimes_cmd(
         }
     }
 
-    // 2. 若系统未装 Tailscale，拉起离线/官方 MSI 安装（仅一次 UAC）
-    if !detected.tailscale.found && first_err.is_none() {
-        match install_managed_component(
-            RuntimeComponent::Tailscale,
-            effective_mirror.as_deref(),
-            Some(&app),
-        )
-        .await
-        {
-            Ok(_) => installed.push("Tailscale".to_string()),
-            Err(e) => first_err = Some(e),
+    // 2. 按当前组网模式补全缺失网络组件（EasyTier 绿色免装零 MSI；仅 Tailscale 模式才装 MSI）
+    let mode = state
+        .config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .network_mode;
+    if first_err.is_none() {
+        match mode {
+            NetworkMode::Easytier if !detected.easytier.found => {
+                match install_managed_component(
+                    RuntimeComponent::EasyTier,
+                    effective_mirror.as_deref(),
+                    Some(&app),
+                )
+                .await
+                {
+                    Ok(_) => installed.push("EasyTier".to_string()),
+                    Err(e) => first_err = Some(e),
+                }
+            }
+            NetworkMode::Tailscale if !detected.tailscale.found => {
+                match install_managed_component(
+                    RuntimeComponent::Tailscale,
+                    effective_mirror.as_deref(),
+                    Some(&app),
+                )
+                .await
+                {
+                    Ok(_) => installed.push("Tailscale".to_string()),
+                    Err(e) => first_err = Some(e),
+                }
+            }
+            _ => {}
         }
     }
 
@@ -361,6 +427,9 @@ pub async fn install_all_missing_runtimes_cmd(
     if let Ok(fresh) = tokio::task::spawn_blocking(move || detect_all_tools(&cur_paths)).await {
         let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
         let mut next = cfg.clone();
+        if let Some(p) = fresh.easytier.path {
+            next.paths.easytier = p;
+        }
         if let Some(p) = fresh.moonlight.path {
             next.paths.moonlight = p;
         }
@@ -389,6 +458,9 @@ pub async fn remove_runtime_component_cmd(
     if matches!(component, RuntimeComponent::Sunshine) {
         state.managed_sunshine.stop();
     }
+    if matches!(component, RuntimeComponent::EasyTier) {
+        state.managed_easytier.stop();
+    }
     remove_managed_component(component).await?;
     let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
     let mut next = cfg.clone();
@@ -404,6 +476,12 @@ pub async fn remove_runtime_component_cmd(
             let cur_norm = normalize_path_for_cmp(PathBuf::from(&next.paths.sunshine).as_path());
             if cur_norm.starts_with(&root_norm) {
                 next.paths.sunshine.clear();
+            }
+        }
+        RuntimeComponent::EasyTier => {
+            let cur_norm = normalize_path_for_cmp(PathBuf::from(&next.paths.easytier).as_path());
+            if cur_norm.starts_with(&root_norm) {
+                next.paths.easytier.clear();
             }
         }
         RuntimeComponent::Tailscale => {}
@@ -497,26 +575,131 @@ pub async fn toggle_managed_sunshine_cmd(
     Ok(build_host_runtime_info(&state).await)
 }
 
+/// 合并用户手动添加的局域网/直连设备到节点列表
+pub(crate) fn merge_manual_devices(snap: &mut TailscaleSnapshot, saved: &[SavedDevice]) {
+    for dev in saved.iter().filter(|d| d.manual) {
+        if snap.peers.iter().any(|p| p.ip4 == dev.ts_ip) {
+            continue;
+        }
+        snap.peers.push(TsPeer {
+            id: format!("manual-{}", dev.ts_ip),
+            hostname: dev.name.clone(),
+            dns_name: "local.direct".to_string(),
+            ip4: dev.ts_ip.clone(),
+            os: "windows".to_string(),
+            online: true,
+            is_self: false,
+            last_seen: dev.last_connected_at.clone(),
+            link: LinkKind::Direct {
+                endpoint: "lan/direct".to_string(),
+            },
+            latency_ms: None,
+            rhinelink: None,
+        });
+    }
+}
+
+/// 按当前组网模式（EasyTier / Tailscale / Direct）拉取统一设备快照
+pub(crate) async fn fetch_network_snapshot(
+    cfg: &AppConfig,
+    easytier_running: bool,
+) -> AppResult<TailscaleSnapshot> {
+    let paths = cfg.paths.clone();
+    let tools = tokio::task::spawn_blocking(move || detect_all_tools(&paths))
+        .await
+        .map_err(|e| AppError::Other(format!("探测网络组件异常: {e}")))?;
+
+    let mut snap = match cfg.network_mode {
+        NetworkMode::Easytier => {
+            let cli_path = tools
+                .easytier
+                .path
+                .as_deref()
+                .and_then(|p| easytier_cli_for_core(PathBuf::from(p).as_path()));
+            if let Some(cli) = cli_path {
+                match crate::easytier::status::fetch_status(
+                    &cli,
+                    cfg.easytier.rpc_port,
+                    &cfg.easytier.network_name,
+                )
+                .await
+                {
+                    Ok((s, _)) => s,
+                    Err(_) => TailscaleSnapshot {
+                        version: if easytier_running {
+                            "EasyTier (连接中)".to_string()
+                        } else {
+                            "EasyTier (未启动)".to_string()
+                        },
+                        backend_state: if easytier_running {
+                            "Starting".to_string()
+                        } else {
+                            "Stopped".to_string()
+                        },
+                        logged_in: false,
+                        self_node: None,
+                        peers: Vec::new(),
+                    },
+                }
+            } else {
+                TailscaleSnapshot {
+                    version: "EasyTier (未安装)".to_string(),
+                    backend_state: "Missing".to_string(),
+                    logged_in: false,
+                    self_node: None,
+                    peers: Vec::new(),
+                }
+            }
+        }
+        NetworkMode::Tailscale => {
+            let Some(ts_exe) = tools.tailscale.path else {
+                return Err(AppError::Tailscale(
+                    "未检测到 Tailscale，可在设置中切换为内置 EasyTier 免装模式".to_string(),
+                ));
+            };
+            fetch_status(PathBuf::from(ts_exe).as_path()).await?
+        }
+        NetworkMode::Direct => {
+            let local_host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Local-PC".to_string());
+            TailscaleSnapshot {
+                version: "局域网直连模式".to_string(),
+                backend_state: "Running".to_string(),
+                logged_in: true,
+                self_node: Some(TsPeer {
+                    id: "direct-self".to_string(),
+                    hostname: local_host,
+                    dns_name: "local.direct".to_string(),
+                    ip4: "0.0.0.0".to_string(),
+                    os: "windows".to_string(),
+                    online: true,
+                    is_self: true,
+                    last_seen: None,
+                    link: LinkKind::Direct {
+                        endpoint: "lan".to_string(),
+                    },
+                    latency_ms: Some(0),
+                    rhinelink: None,
+                }),
+                peers: Vec::new(),
+            }
+        }
+    };
+
+    merge_manual_devices(&mut snap, &cfg.devices);
+    Ok(snap)
+}
+
 #[tauri::command]
 pub async fn refresh_tailscale_devices(
     state: State<'_, AppRuntimeState>,
 ) -> AppResult<TailscaleSnapshot> {
-    let (paths, agent_port) = {
-        let cfg = state.config.read().unwrap_or_else(|e| e.into_inner());
-        (cfg.paths.clone(), cfg.host.agent_port)
-    };
-    let ts_path = tokio::task::spawn_blocking(move || detect_all_tools(&paths).tailscale.path)
-        .await
-        .ok()
-        .flatten();
+    let cfg = state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let agent_port = cfg.host.agent_port;
+    let et_running = state.managed_easytier.is_running();
 
-    let Some(ts_exe) = ts_path else {
-        return Err(AppError::Tailscale("未检测到 Tailscale 可执行文件".to_string()));
-    };
+    let mut snap = fetch_network_snapshot(&cfg, et_running).await?;
 
-    let mut snap = fetch_status(PathBuf::from(ts_exe).as_path()).await?;
-
-    // 限制并发探测数量（最多同时 12 个）防止大 Tailnet 爆发建连
+    // 限制并发探测数量（最多同时 12 个）防止大网段爆发建连
     let sem = Arc::new(tokio::sync::Semaphore::new(12));
     let mut handles = Vec::new();
     for (idx, peer) in snap.peers.iter().enumerate() {
@@ -548,21 +731,86 @@ pub async fn ping_device(
     target_ip: String,
 ) -> AppResult<(PingResult, ProfileRecommendation)> {
     let validated_ip = validate_agent_host_ip(&target_ip)?.to_string();
-    let paths = state
-        .config
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .paths
-        .clone();
-    let ts_path = tokio::task::spawn_blocking(move || detect_all_tools(&paths).tailscale.path)
+    let cfg = state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let paths = cfg.paths.clone();
+    let tools = tokio::task::spawn_blocking(move || detect_all_tools(&paths))
         .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| AppError::Tailscale("未找到 Tailscale".to_string()))?;
+        .map_err(|e| AppError::Other(format!("探测工具异常: {e}")))?;
 
-    let ping = ping_peer(PathBuf::from(ts_path).as_path(), &validated_ip, 3).await?;
+    let ping = match cfg.network_mode {
+        NetworkMode::Easytier => {
+            let cli = tools
+                .easytier
+                .path
+                .as_deref()
+                .and_then(|p| easytier_cli_for_core(PathBuf::from(p).as_path()));
+            if let Some(cli_path) = cli {
+                match crate::easytier::status::ping_peer(
+                    &cli_path,
+                    cfg.easytier.rpc_port,
+                    &validated_ip,
+                    &cfg.easytier.network_name,
+                )
+                .await
+                {
+                    Ok(pr) => pr,
+                    Err(_) => tcp_probe_ping(&validated_ip, cfg.host.agent_port).await?,
+                }
+            } else {
+                tcp_probe_ping(&validated_ip, cfg.host.agent_port).await?
+            }
+        }
+        NetworkMode::Tailscale => {
+            let ts_path = tools
+                .tailscale
+                .path
+                .ok_or_else(|| AppError::Tailscale("未找到 Tailscale".to_string()))?;
+            ping_peer(PathBuf::from(ts_path).as_path(), &validated_ip, 3).await?
+        }
+        NetworkMode::Direct => tcp_probe_ping(&validated_ip, cfg.host.agent_port).await?,
+    };
+
     let rec = recommend_for_link(ping.link.is_direct(), ping.latency_ms);
     Ok((ping, rec))
+}
+
+async fn tcp_probe_ping(target_ip: &str, agent_port: u16) -> AppResult<PingResult> {
+    let start = std::time::Instant::now();
+    let ip: std::net::IpAddr = target_ip
+        .parse()
+        .map_err(|_| AppError::InvalidInput(format!("非法 IP: {target_ip}")))?;
+    let mut reachable = false;
+    for port in [agent_port, 47984u16, 47989u16] {
+        let addr = std::net::SocketAddr::new(ip, port);
+        if tokio::time::timeout(
+            std::time::Duration::from_millis(1200),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false)
+        {
+            reachable = true;
+            break;
+        }
+    }
+    let ms = start.elapsed().as_millis().max(1).min(u32::MAX as u128) as u32;
+    Ok(PingResult {
+        target_ip: target_ip.to_string(),
+        link: if reachable {
+            LinkKind::Direct {
+                endpoint: "lan/direct".to_string(),
+            }
+        } else {
+            LinkKind::Unknown
+        },
+        latency_ms: if reachable { Some(ms) } else { None },
+        raw_output: if reachable {
+            format!("TCP 直连探测成功: {ms}ms")
+        } else {
+            "TCP 探测未响应".to_string()
+        },
+    })
 }
 
 #[tauri::command]
@@ -855,19 +1103,20 @@ pub async fn connect_host(
     {
         let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
         let mut next = cfg.clone();
-        let existing_mac = next
+        let existing = next
             .devices
             .iter()
             .find(|d| d.ts_ip == safe_ip)
-            .map(|d| (d.mac.clone(), d.wol_relay.clone()))
+            .map(|d| (d.mac.clone(), d.wol_relay.clone(), d.manual))
             .unwrap_or_default();
         next.upsert_device(SavedDevice {
             name: host_name,
             ts_ip: safe_ip,
-            mac: existing_mac.0,
-            wol_relay: existing_mac.1,
+            mac: existing.0,
+            wol_relay: existing.1,
             last_profile: profile_id,
             last_connected_at: Some(Utc::now().to_rfc3339()),
+            manual: existing.2,
         });
         if save_config(&next).is_ok() {
             *cfg = next.clone();
@@ -1167,4 +1416,321 @@ pub async fn export_diagnostics_bundle_cmd(
 ) -> AppResult<String> {
     let cfg = state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
     export_diagnostics_zip(&cfg, &report).await
+}
+
+async fn build_easytier_status(state: &AppRuntimeState) -> EasyTierRuntimeStatus {
+    let cfg = state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let running = state.managed_easytier.is_running();
+    let elevated_supervisor = state.managed_easytier.is_elevated_supervisor();
+    let last_error = state.managed_easytier.last_error();
+    let has_secret = has_network_secret();
+
+    let paths = cfg.paths.clone();
+    let cli_opt = tokio::task::spawn_blocking(move || {
+        detect_all_tools(&paths)
+            .easytier
+            .path
+            .and_then(|p| easytier_cli_for_core(PathBuf::from(p).as_path()))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(cli) = cli_opt {
+        if let Ok((snap, nat)) = crate::easytier::status::fetch_status(
+            &cli,
+            cfg.easytier.rpc_port,
+            &cfg.easytier.network_name,
+        )
+        .await
+        {
+            return EasyTierRuntimeStatus {
+                running: true,
+                elevated_supervisor,
+                version: Some(snap.version),
+                virtual_ipv4: snap
+                    .self_node
+                    .as_ref()
+                    .map(|n| n.ip4.clone())
+                    .filter(|s| !s.is_empty()),
+                hostname: snap.self_node.as_ref().map(|n| n.hostname.clone()),
+                network_name: cfg.easytier.network_name,
+                has_secret,
+                nat_type: nat,
+                peer_count: snap.peers.len(),
+                rpc_port: cfg.easytier.rpc_port,
+                last_error,
+            };
+        }
+    }
+
+    EasyTierRuntimeStatus {
+        running,
+        elevated_supervisor,
+        version: None,
+        virtual_ipv4: None,
+        hostname: None,
+        network_name: cfg.easytier.network_name,
+        has_secret,
+        nat_type: "Unknown".to_string(),
+        peer_count: 0,
+        rpc_port: cfg.easytier.rpc_port,
+        last_error,
+    }
+}
+
+#[tauri::command]
+pub async fn get_easytier_status(
+    state: State<'_, AppRuntimeState>,
+) -> AppResult<EasyTierRuntimeStatus> {
+    Ok(build_easytier_status(&state).await)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GeneratedEasyTierRoom {
+    pub network_name: String,
+    pub network_secret: String,
+    pub invite_code: String,
+}
+
+#[tauri::command]
+pub fn generate_easytier_room_cmd(
+    state: State<'_, AppRuntimeState>,
+) -> AppResult<GeneratedEasyTierRoom> {
+    let nodes = state
+        .config
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .easytier
+        .public_nodes
+        .clone();
+    let (network_name, network_secret) = generate_random_room();
+    let invite_code = encode_invite_code(&EasyTierInvitePayload {
+        network_name: network_name.clone(),
+        network_secret: network_secret.clone(),
+        public_nodes: nodes,
+    })?;
+    Ok(GeneratedEasyTierRoom {
+        network_name,
+        network_secret,
+        invite_code,
+    })
+}
+
+#[tauri::command]
+pub fn export_easytier_invite_cmd(state: State<'_, AppRuntimeState>) -> AppResult<String> {
+    let cfg = state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let secret = load_network_secret()?.ok_or_else(|| {
+        AppError::Config("当前尚未保存组网房间密钥，请先配置或生成房间".to_string())
+    })?;
+    encode_invite_code(&EasyTierInvitePayload {
+        network_name: cfg.easytier.network_name,
+        network_secret: secret,
+        public_nodes: cfg.easytier.public_nodes,
+    })
+}
+
+#[tauri::command]
+pub fn import_easytier_invite_cmd(
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+    invite_code: String,
+) -> AppResult<AppConfig> {
+    let payload = decode_invite_code(&invite_code)?;
+    save_network_secret(&payload.network_secret)?;
+
+    let saved = {
+        let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = cfg.clone();
+        next.network_mode = NetworkMode::Easytier;
+        next.easytier.network_name = payload.network_name;
+        next.easytier.public_nodes = payload.public_nodes;
+        next.easytier.enabled = true;
+        save_config(&next)?;
+        *cfg = next.clone();
+        next
+    };
+    let _ = app.emit("config://updated", &saved);
+    Ok(saved)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn save_easytier_config_cmd(
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+    network_name: String,
+    network_secret: Option<String>,
+    public_nodes: Vec<String>,
+    virtual_ipv4: String,
+    latency_first: bool,
+    enable_kcp_proxy: bool,
+    private_mode: bool,
+    enabled: bool,
+) -> AppResult<AppConfig> {
+    let clean_name = network_name.trim().to_string();
+    validate_network_name(&clean_name)?;
+    validate_virtual_ipv4_opt(&virtual_ipv4)?;
+
+    let mut clean_nodes = Vec::new();
+    for n in public_nodes {
+        if !n.trim().is_empty() {
+            clean_nodes.push(validate_peer_uri(&n)?);
+        }
+    }
+    if clean_nodes.is_empty() {
+        clean_nodes.push(DEFAULT_PUBLIC_NODE.to_string());
+    }
+
+    if let Some(sec) = network_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        save_network_secret(sec)?;
+    }
+
+    let saved = {
+        let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = cfg.clone();
+        next.network_mode = NetworkMode::Easytier;
+        next.easytier.network_name = clean_name;
+        next.easytier.public_nodes = clean_nodes;
+        next.easytier.virtual_ipv4 = virtual_ipv4.trim().to_string();
+        next.easytier.latency_first = latency_first;
+        next.easytier.enable_kcp_proxy = enable_kcp_proxy;
+        next.easytier.private_mode = private_mode;
+        next.easytier.enabled = enabled;
+        save_config(&next)?;
+        *cfg = next.clone();
+        next
+    };
+    let _ = app.emit("config://updated", &saved);
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn toggle_easytier_cmd(
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+    start: bool,
+) -> AppResult<EasyTierRuntimeStatus> {
+    if !start {
+        state.managed_easytier.stop();
+        {
+            let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
+            let mut next = cfg.clone();
+            next.easytier.enabled = false;
+            save_config(&next)?;
+            *cfg = next.clone();
+            let _ = app.emit("config://updated", &next);
+        }
+        return Ok(build_easytier_status(&state).await);
+    }
+
+    let cfg = state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let paths = cfg.paths.clone();
+    let core_exe = tokio::task::spawn_blocking(move || detect_all_tools(&paths).easytier.path)
+        .await
+        .map_err(|e| AppError::Other(format!("探测 EasyTier 异常: {e}")))?
+        .ok_or_else(|| {
+            AppError::NotFound("未找到内置 EasyTier，请在设置页一键下载或使用离线整合包".to_string())
+        })?;
+
+    let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "RhineLink-PC".to_string());
+    let et_cfg = cfg.easytier.clone();
+    let runner = state.managed_easytier.clone();
+    let core_pb = PathBuf::from(&core_exe);
+
+    tokio::task::spawn_blocking(move || runner.start(&core_pb, &et_cfg, &hostname))
+        .await
+        .map_err(|e| AppError::Other(format!("启动 EasyTier 线程异常: {e}")))??;
+
+    // 持久化开启状态
+    {
+        let mut c = state.config.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = c.clone();
+        next.network_mode = NetworkMode::Easytier;
+        next.easytier.enabled = true;
+        save_config(&next)?;
+        *c = next.clone();
+        let _ = app.emit("config://updated", &next);
+    }
+
+    // 最多等待 4 秒让 DHCP 分配虚拟 IP 并立即重绑 Host Agent
+    if let Some(cli) = easytier_cli_for_core(PathBuf::from(&core_exe).as_path()) {
+        for _ in 0..8 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if let Ok(ip) = crate::easytier::status::get_self_ipv4(&cli, cfg.easytier.rpc_port).await
+            {
+                if cfg.host.enabled {
+                    let target = std::net::SocketAddr::new(
+                        std::net::IpAddr::V4(ip),
+                        cfg.host.agent_port,
+                    );
+                    let _ = state
+                        .agent_server
+                        .start_on_addr(target, state.agent_state.clone())
+                        .await;
+                }
+                break;
+            }
+        }
+    }
+
+    let status = build_easytier_status(&state).await;
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn add_manual_device_cmd(
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+    name: String,
+    ip: String,
+    mac: Option<String>,
+) -> AppResult<AppConfig> {
+    let clean_name = name.trim().to_string();
+    if clean_name.is_empty() || clean_name.len() > 64 {
+        return Err(AppError::InvalidInput("设备名称长度需在 1 到 64 个字符之间".to_string()));
+    }
+    let valid_ip = validate_agent_host_ip(&ip)?.to_string();
+    let saved = {
+        let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = cfg.clone();
+        let existing_profile = next
+            .devices
+            .iter()
+            .find(|d| d.ts_ip == valid_ip)
+            .map(|d| d.last_profile.clone())
+            .unwrap_or_else(|| next.client.default_profile.clone());
+        next.upsert_device(SavedDevice {
+            name: clean_name,
+            ts_ip: valid_ip,
+            mac: mac.unwrap_or_default().trim().to_string(),
+            wol_relay: String::new(),
+            last_profile: existing_profile,
+            last_connected_at: None,
+            manual: true,
+        });
+        save_config(&next)?;
+        *cfg = next.clone();
+        next
+    };
+    let _ = app.emit("config://updated", &saved);
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn remove_manual_device_cmd(
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+    ip: String,
+) -> AppResult<AppConfig> {
+    let saved = {
+        let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = cfg.clone();
+        next.devices.retain(|d| !(d.ts_ip == ip.trim() && d.manual));
+        save_config(&next)?;
+        *cfg = next.clone();
+        next
+    };
+    let _ = app.emit("config://updated", &saved);
+    Ok(saved)
 }

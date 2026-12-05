@@ -212,8 +212,42 @@ pub fn run_elevated_task_pipe(pipe_name: &str, handshake_token: &str) -> AppResu
     execute_task_direct(&task)
 }
 
+/// 判断当前进程是否已具备管理员提升权限（TokenElevation）
 #[cfg(windows)]
-fn verify_pipe_server_is_rhinelink(file: &std::fs::File) -> AppResult<()> {
+pub fn is_current_process_elevated() -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_current_process_elevated() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub(crate) fn verify_pipe_server_is_rhinelink(file: &std::fs::File) -> AppResult<()> {
     use std::os::windows::io::AsRawHandle;
     use windows::core::PWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -449,10 +483,11 @@ fn restart_sunshine_service_cmd() -> AppResult<()> {
 }
 
 fn apply_firewall_rules(allow_lan: bool, agent_port: u16) -> AppResult<()> {
+    // 同时放行内置 EasyTier 默认虚拟子网 (10.126.126.0/24) 与 Tailscale CGNAT (100.64.0.0/10)
     let remote_ip = if allow_lan {
-        "100.64.0.0/10,LocalSubnet"
+        "10.126.126.0/24,100.64.0.0/10,LocalSubnet"
     } else {
-        "100.64.0.0/10"
+        "10.126.126.0/24,100.64.0.0/10"
     };
 
     let rules = [
@@ -473,6 +508,18 @@ fn apply_firewall_rules(allow_lan: bool, agent_port: u16) -> AppResult<()> {
             "UDP",
             "47998-48000".to_string(),
             remote_ip,
+        ),
+        (
+            "RhineLink-EasyTier-P2P-UDP",
+            "UDP",
+            "11010".to_string(),
+            "any",
+        ),
+        (
+            "RhineLink-EasyTier-P2P-TCP",
+            "TCP",
+            "11010".to_string(),
+            "any",
         ),
     ];
 
@@ -549,7 +596,7 @@ fn apply_firewall_rules(allow_lan: bool, agent_port: u16) -> AppResult<()> {
 
 /// 构造仅允许管道创建者 (OW) 与本地管理员组 (BA) 本地访问的 Win32 Named Pipe（拒绝远程客户端）
 #[cfg(windows)]
-fn create_restricted_named_pipe(
+pub(crate) fn create_restricted_named_pipe(
     pipe_name: &str,
 ) -> Result<tokio::net::windows::named_pipe::NamedPipeServer, String> {
     use std::ffi::c_void;

@@ -31,6 +31,7 @@ pub struct ToolInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetectedTools {
+    pub easytier: ToolInfo,
     pub tailscale: ToolInfo,
     pub sunshine: ToolInfo,
     pub moonlight: ToolInfo,
@@ -38,7 +39,27 @@ pub struct DetectedTools {
 
 impl DetectedTools {
     pub fn all_found(&self) -> bool {
-        self.tailscale.found && self.sunshine.found && self.moonlight.found
+        (self.easytier.found || self.tailscale.found) && self.sunshine.found && self.moonlight.found
+    }
+
+    pub fn all_found_for_mode(&self, mode: crate::config::NetworkMode) -> bool {
+        let net_ok = match mode {
+            crate::config::NetworkMode::Easytier => self.easytier.found,
+            crate::config::NetworkMode::Tailscale => self.tailscale.found,
+            crate::config::NetworkMode::Direct => true,
+        };
+        net_ok && self.sunshine.found && self.moonlight.found
+    }
+}
+
+/// 根据 `easytier-core.exe` 所在目录推导同级 `easytier-cli.exe`
+pub fn easytier_cli_for_core(core_exe: &Path) -> Option<PathBuf> {
+    let dir = core_exe.parent()?;
+    let cli = dir.join("easytier-cli.exe");
+    if cli.is_file() {
+        Some(strip_verbatim_prefix(cli))
+    } else {
+        None
     }
 }
 
@@ -135,6 +156,16 @@ pub fn query_sunshine_service_exe() -> Option<PathBuf> {
 
 pub fn detect_all_tools(configured: &ToolPathsConfig) -> DetectedTools {
     DetectedTools {
+        easytier: detect_tool(
+            "EasyTier",
+            RuntimeComponent::EasyTier,
+            &configured.easytier,
+            &["EasyTier"],
+            &[r"C:\Program Files\EasyTier\easytier-core.exe"],
+            "easytier-core.exe",
+            "",
+            "https://github.com/EasyTier/EasyTier/releases",
+        ),
         tailscale: detect_tool(
             "Tailscale",
             RuntimeComponent::Tailscale,

@@ -2,7 +2,7 @@ use crate::agent::auth::{compute_trust_code, validate_public_key_and_id, DeviceI
 use crate::display::DisplayInfo;
 use crate::error::{AppError, AppResult};
 use crate::sunshine::api::SunshineApp;
-use crate::tailscale::{is_tailscale_ip, AgentHelloInfo};
+use crate::tailscale::{is_private_or_mesh_ip, AgentHelloInfo};
 use crate::transfer::ChunkUploadResponse;
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -29,16 +29,16 @@ pub struct AgentClient {
     identity: Arc<DeviceIdentity>,
 }
 
-/// 严格校验目标主机地址：必须是合法的 Tailscale IP（100.64.0.0/10 / fd7a:115c:a1e0::/48）或回环地址，
-/// 防止 SSRF、URL 权限段注入与 Ed25519 签名泄露，并正确为 IPv6 加方括号。
+/// 严格校验目标主机地址：必须是合法的私网/虚拟组网 IP（EasyTier/RFC1918、Tailscale CGNAT/ULA 或回环），
+/// 防止公网/云元数据 SSRF、URL 权限段注入与 Ed25519 签名泄露，并正确为 IPv6 加方括号。
 pub fn validate_agent_host_ip(host_ip: &str) -> AppResult<IpAddr> {
     let trimmed = host_ip.trim();
     let ip: IpAddr = trimmed
         .parse()
         .map_err(|_| AppError::Agent(format!("非法的主机 IP 地址: {trimmed}")))?;
-    if !is_tailscale_ip(ip) && !ip.is_loopback() {
+    if !is_private_or_mesh_ip(ip) {
         return Err(AppError::Agent(format!(
-            "拒绝连接非 Tailscale 内网地址: {ip}"
+            "拒绝连接非私网/虚拟组网地址: {ip}"
         )));
     }
     Ok(ip)
@@ -470,11 +470,13 @@ mod tests {
     #[test]
     fn validates_host_ip_and_blocks_ssrf_and_path_injection() {
         assert!(validate_agent_host_ip("100.99.15.12").is_ok());
+        assert!(validate_agent_host_ip("10.126.126.1").is_ok());
+        assert!(validate_agent_host_ip("192.168.1.1").is_ok());
         assert!(validate_agent_host_ip("127.0.0.1").is_ok());
         assert!(validate_agent_host_ip("fd7a:115c:a1e0::1").is_ok());
-        // 拒绝公网/局域网/元数据 IP 和 URL 注入
+        // 拒绝公网/链路本地元数据 IP 和 URL 注入
         assert!(validate_agent_host_ip("169.254.169.254").is_err());
-        assert!(validate_agent_host_ip("192.168.1.1").is_err());
+        assert!(validate_agent_host_ip("8.8.8.8").is_err());
         assert!(validate_agent_host_ip("evil.com/path#").is_err());
         assert!(validate_agent_host_ip("100.64.0.1@evil.com").is_err());
     }

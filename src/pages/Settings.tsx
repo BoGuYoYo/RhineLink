@@ -149,7 +149,7 @@ export function Settings() {
             系统设置
           </h1>
           <p className="mt-0.5 text-xs text-ink-500">
-            开机自启、剪贴板策略、内置运行环境与更新、Tailscale ACL 模板与开源许可
+            开机自启、剪贴板策略、内置绿色运行环境与更新、开源许可信息
           </p>
         </div>
 
@@ -438,9 +438,10 @@ export function Settings() {
         <div className="mt-4 space-y-3 text-xs">
           {(
             [
-              ["tailscale", "Tailscale CLI (tailscale.exe)"],
+              ["easytier", "EasyTier 绿色核心 (easytier-core.exe)"],
               ["sunshine", "Sunshine (sunshine.exe)"],
               ["moonlight", "Moonlight (Moonlight.exe)"],
+              ["tailscale", "Tailscale CLI (可选，tailscale.exe)"],
             ] as const
           ).map(([key, label]) => (
             <div key={key}>
@@ -494,9 +495,10 @@ export function Settings() {
         </h2>
         <p className="mt-2 leading-relaxed">
           RhineLink 作为独立进程编排客户端，通过 CLI 与本机 API 调度{" "}
+          <span className="font-medium text-ink-900">EasyTier (Apache-2.0 / Wintun)</span>、
           <span className="font-medium text-ink-900">Sunshine (GPLv3)</span>、
           <span className="font-medium text-ink-900">Moonlight Qt (GPLv3)</span>{" "}
-          与{" "}
+          与可选的{" "}
           <span className="font-medium text-ink-900">
             Tailscale (BSD-3-Clause)
           </span>

@@ -62,7 +62,7 @@ export function Diagnostics() {
             一键链路与环境诊断
           </h1>
           <p className="mt-0.5 text-xs text-ink-500">
-            自动检测 Tailscale UDP 穿透、DERP 延迟、Sunshine 运行状态、物理编码显卡锁定、虚拟显卡与端口冲突
+            自动检测 EasyTier / 局域网 / Tailscale 穿透与 NAT 类型、Sunshine 运行状态、物理编码显卡锁定与端口冲突
           </p>
         </div>
 
