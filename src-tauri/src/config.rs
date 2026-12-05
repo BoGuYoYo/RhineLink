@@ -47,12 +47,13 @@ impl Default for EasyTierConfig {
         Self {
             enabled: false,
             network_name: String::new(),
-            public_nodes: vec!["tcp://public.easytier.top:11010".to_string()],
+            public_nodes: crate::easytier::default_public_nodes(),
             virtual_ipv4: String::new(),
             rpc_port: 15898,
             latency_first: true,
             enable_kcp_proxy: false,
-            private_mode: true,
+            // 注意：private_mode=true 会拒绝连接一切异网公共发现/中继节点，仅适用于自建同密钥私服
+            private_mode: false,
         }
     }
 }
@@ -199,7 +200,7 @@ fn default_true() -> bool {
     true
 }
 fn default_version() -> u32 {
-    1
+    2
 }
 fn default_agent_port() -> u16 {
     47100
@@ -295,6 +296,42 @@ pub fn load_or_create_config() -> AppResult<AppConfig> {
     load_or_create_config_at(&config_path())
 }
 
+/// 自动升级旧版配置：
+/// - v1 曾错误默认开启 `private_mode = true` 且仅配置已失效的 `tcp://public.easytier.top:11010`，
+///   会导致 EasyTier 拒绝连接异网公共节点从而一直卡在「DHCP 分配中」。
+/// - 迁移到 v2 时自动修复该旧默认配置，同时完整保留用户自建的私有中继节点。
+fn migrate_config(cfg: &mut AppConfig) -> bool {
+    let mut changed = false;
+    if cfg.profile.is_empty() {
+        cfg.profile = builtin_profiles();
+        changed = true;
+    }
+    if cfg.version < 2 {
+        let all_legacy_or_empty = cfg.easytier.public_nodes.is_empty()
+            || cfg
+                .easytier
+                .public_nodes
+                .iter()
+                .all(|n| crate::easytier::is_legacy_broken_public_node(n));
+        if all_legacy_or_empty {
+            cfg.easytier.public_nodes = crate::easytier::default_public_nodes();
+            cfg.easytier.private_mode = false;
+        } else if cfg.easytier.private_mode
+            && cfg.easytier.public_nodes.iter().any(|n| {
+                crate::easytier::is_legacy_broken_public_node(n)
+                    || crate::easytier::DEFAULT_PUBLIC_NODES
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(n.trim()))
+            })
+        {
+            cfg.easytier.private_mode = false;
+        }
+        cfg.version = 2;
+        changed = true;
+    }
+    changed
+}
+
 pub fn load_or_create_config_at(path: &Path) -> AppResult<AppConfig> {
     let bak_path = backup_path_for(path);
     if path.exists() {
@@ -306,8 +343,8 @@ pub fn load_or_create_config_at(path: &Path) -> AppResult<AppConfig> {
 
         match primary_res {
             Ok(mut cfg) => {
-                if cfg.profile.is_empty() {
-                    cfg.profile = builtin_profiles();
+                if migrate_config(&mut cfg) {
+                    let _ = save_config_at(path, &cfg);
                 }
                 return Ok(cfg);
             }
@@ -321,9 +358,7 @@ pub fn load_or_create_config_at(path: &Path) -> AppResult<AppConfig> {
                                 path.display(),
                                 bak_path.display()
                             );
-                            if recovered.profile.is_empty() {
-                                recovered.profile = builtin_profiles();
-                            }
+                            migrate_config(&mut recovered);
                             let _ = save_config_at(path, &recovered);
                             return Ok(recovered);
                         }
@@ -336,9 +371,7 @@ pub fn load_or_create_config_at(path: &Path) -> AppResult<AppConfig> {
         let bak_content = fs::read_to_string(&bak_path)?;
         let mut recovered: AppConfig = toml::from_str(&bak_content)
             .map_err(|e| AppError::Config(format!("从备份恢复 config.toml 失败: {e}")))?;
-        if recovered.profile.is_empty() {
-            recovered.profile = builtin_profiles();
-        }
+        migrate_config(&mut recovered);
         save_config_at(path, &recovered)?;
         Ok(recovered)
     } else {
@@ -567,5 +600,62 @@ mod tests {
         });
         assert_eq!(cfg.devices.len(), 2);
         assert_eq!(cfg.devices[0].name, "First-Updated");
+    }
+
+    #[test]
+    fn migrates_v1_broken_easytier_defaults_while_preserving_custom_self_hosted() {
+        let dir = std::env::temp_dir().join(format!("rhinelink-mig-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1) 旧 v1 默认配置（private_mode=true + 失效的 public.easytier.top）应自动迁移修复
+        let v1_default_path = dir.join("v1_default.toml");
+        fs::write(
+            &v1_default_path,
+            r#"
+version = 1
+network_mode = "easytier"
+
+[easytier]
+enabled = true
+network_name = "bogu"
+public_nodes = ["tcp://public.easytier.top:11010"]
+private_mode = true
+"#,
+        )
+        .unwrap();
+        let migrated = load_or_create_config_at(&v1_default_path).unwrap();
+        assert_eq!(migrated.version, 2);
+        assert!(!migrated.easytier.private_mode);
+        assert_eq!(
+            migrated.easytier.public_nodes,
+            crate::easytier::default_public_nodes()
+        );
+        assert_eq!(migrated.easytier.network_name, "bogu");
+
+        // 2) 用户自建私有中继节点应完整保留，不被覆盖
+        let v1_custom_path = dir.join("v1_custom.toml");
+        fs::write(
+            &v1_custom_path,
+            r#"
+version = 1
+network_mode = "easytier"
+
+[easytier]
+enabled = true
+network_name = "mycorp"
+public_nodes = ["tcp://198.51.100.10:11010"]
+private_mode = true
+"#,
+        )
+        .unwrap();
+        let custom = load_or_create_config_at(&v1_custom_path).unwrap();
+        assert_eq!(custom.version, 2);
+        assert!(custom.easytier.private_mode);
+        assert_eq!(
+            custom.easytier.public_nodes,
+            vec!["tcp://198.51.100.10:11010".to_string()]
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

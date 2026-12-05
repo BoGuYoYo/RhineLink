@@ -1,7 +1,9 @@
+use crate::easytier::EasyTierConnectorStatus;
 use crate::error::{AppError, AppResult};
 use crate::tailscale::ping::PingResult;
 use crate::tailscale::{LinkKind, TailscaleSnapshot, TsPeer};
 use serde::Deserialize;
+use serde_json::Value;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::Duration;
@@ -287,6 +289,59 @@ async fn run_easytier_cli(cli_exe: &Path, rpc_port: u16, subcmd: &str) -> AppRes
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+pub fn parse_easytier_connectors_json(raw_json: &str) -> Vec<EasyTierConnectorStatus> {
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw_json) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let url = item
+            .get("url")
+            .and_then(|u| match u {
+                Value::String(s) => Some(s.as_str()),
+                Value::Object(map) => map.get("url").and_then(|v| v.as_str()),
+                _ => None,
+            })
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if url.is_empty() {
+            continue;
+        }
+        // EasyTier proto ConnectorStatus: 0 = CONNECTED, 1 = DISCONNECTED, 2 = CONNECTING
+        let status = match item.get("status") {
+            Some(Value::Number(n)) => match n.as_i64() {
+                Some(0) => "connected",
+                Some(2) => "connecting",
+                _ => "disconnected",
+            },
+            Some(Value::String(s)) => {
+                let lower = s.trim().to_ascii_lowercase();
+                if lower == "connected" {
+                    "connected"
+                } else if lower == "connecting" {
+                    "connecting"
+                } else {
+                    "disconnected"
+                }
+            }
+            _ => "disconnected",
+        };
+        out.push(EasyTierConnectorStatus {
+            url,
+            status: status.to_string(),
+        });
+    }
+    out
+}
+
+pub async fn fetch_connectors(cli_exe: &Path, rpc_port: u16) -> Vec<EasyTierConnectorStatus> {
+    match run_easytier_cli(cli_exe, rpc_port, "connector").await {
+        Ok(raw) => parse_easytier_connectors_json(&raw),
+        Err(_) => Vec::new(),
+    }
+}
+
 pub async fn fetch_status(
     cli_exe: &Path,
     rpc_port: u16,
@@ -414,5 +469,20 @@ mod tests {
         let office = snap.peers.iter().find(|p| p.hostname == "OFFICE-PC").unwrap();
         assert_eq!(office.latency_ms, Some(49));
         assert!(matches!(office.link, LinkKind::Relay { .. }));
+    }
+
+    #[test]
+    fn parses_real_easytier_v264_connector_json() {
+        let sample = r#"[
+          { "url": { "url": "tcp://et1.fuis.top:11010" }, "status": 0 },
+          { "url": { "url": "tcp://public.easytier.top:11010" }, "status": 1 },
+          { "url": { "url": "tcp://easytier.weiai.org.cn:11010" }, "status": 2 }
+        ]"#;
+        let parsed = parse_easytier_connectors_json(sample);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].url, "tcp://et1.fuis.top:11010");
+        assert_eq!(parsed[0].status, "connected");
+        assert_eq!(parsed[1].status, "disconnected");
+        assert_eq!(parsed[2].status, "connecting");
     }
 }

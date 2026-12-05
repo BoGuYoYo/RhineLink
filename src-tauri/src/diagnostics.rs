@@ -175,13 +175,54 @@ pub async fn run_full_diagnostics(
                                 }
                             }
                         }
-                        _ => {
+                        Ok((_, _)) => {
+                            let connectors =
+                                crate::easytier::status::fetch_connectors(&cli, cfg.easytier.rpc_port)
+                                    .await;
+                            let connected_count = connectors
+                                .iter()
+                                .filter(|c| c.status == "connected")
+                                .count();
+                            let detail = if connected_count == 0 {
+                                if cfg.easytier.private_mode {
+                                    "当前开启了「自建同密钥私服模式 (private_mode)」，会拒绝连接一切公共发现/中继节点。请前往「虚拟组网」取消勾选该项或改填可用节点。".to_string()
+                                } else {
+                                    format!(
+                                        "当前 0/{} 个公共节点已连通，DHCP 需至少连通一个节点后才能分配虚拟 IP。请在「虚拟组网」点击「恢复推荐节点」重试。",
+                                        connectors.len().max(cfg.easytier.public_nodes.len())
+                                    )
+                                }
+                            } else {
+                                format!(
+                                    "已有 {connected_count} 个公共节点连通，正在等待 DHCP 分配虚拟 IP（通常 3-5 秒内完成）。"
+                                )
+                            };
+                            items.push(DiagItem {
+                                id: "easytier_status".to_string(),
+                                title: "EasyTier 免装组网状态".to_string(),
+                                severity: if connected_count == 0 {
+                                    DiagSeverity::Error
+                                } else {
+                                    DiagSeverity::Warn
+                                },
+                                summary: if connected_count == 0 {
+                                    "EasyTier 已启动但尚未连通任何公共/中继节点（DHCP 无法分配 IP）"
+                                        .to_string()
+                                } else {
+                                    "公共节点已连通，正在分配虚拟 IP".to_string()
+                                },
+                                detail,
+                                fix_action: None,
+                                fix_label: None,
+                            });
+                        }
+                        Err(_) => {
                             items.push(DiagItem {
                                 id: "easytier_status".to_string(),
                                 title: "EasyTier 免装组网状态".to_string(),
                                 severity: DiagSeverity::Warn,
                                 summary: "内置 EasyTier 尚未启动或尚未连接房间".to_string(),
-                                detail: "请在首页或设置页填写/粘贴组网房间口令并点击「启动组网」（单次 UAC 授权即可建立虚拟网卡，退出软件自动销毁）。".to_string(),
+                                detail: "请在「虚拟组网」填写/粘贴组网房间口令并点击「启动组网」（单次 UAC 授权即可建立虚拟网卡，退出软件自动销毁）。".to_string(),
                                 fix_action: None,
                                 fix_label: None,
                             });

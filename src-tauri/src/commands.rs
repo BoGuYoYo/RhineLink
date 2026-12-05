@@ -12,9 +12,9 @@ use crate::display::{
 };
 use crate::easytier::runner::ManagedEasyTierRunner;
 use crate::easytier::{
-    decode_invite_code, encode_invite_code, generate_random_room, has_network_secret,
-    load_network_secret, save_network_secret, validate_network_name, validate_peer_uri,
-    validate_virtual_ipv4_opt, EasyTierInvitePayload, EasyTierRuntimeStatus, DEFAULT_PUBLIC_NODE,
+    decode_invite_code, default_public_nodes, encode_invite_code, generate_random_room,
+    has_network_secret, load_network_secret, save_network_secret, validate_network_name,
+    validate_peer_uri, validate_virtual_ipv4_opt, EasyTierInvitePayload, EasyTierRuntimeStatus,
 };
 use crate::elevate::{run_or_elevate, ElevatedTask};
 use crate::error::{AppError, AppResult};
@@ -107,7 +107,7 @@ pub fn update_config(
         }
     }
     new_config.easytier.public_nodes = if clean_nodes.is_empty() {
-        vec![DEFAULT_PUBLIC_NODE.to_string()]
+        default_public_nodes()
     } else {
         clean_nodes
     };
@@ -1437,6 +1437,8 @@ async fn build_easytier_status(state: &AppRuntimeState) -> EasyTierRuntimeStatus
     .flatten();
 
     if let Some(cli) = cli_opt {
+        let connectors =
+            crate::easytier::status::fetch_connectors(&cli, cfg.easytier.rpc_port).await;
         if let Ok((snap, nat)) = crate::easytier::status::fetch_status(
             &cli,
             cfg.easytier.rpc_port,
@@ -1459,9 +1461,24 @@ async fn build_easytier_status(state: &AppRuntimeState) -> EasyTierRuntimeStatus
                 nat_type: nat,
                 peer_count: snap.peers.len(),
                 rpc_port: cfg.easytier.rpc_port,
+                connectors,
                 last_error,
             };
         }
+        return EasyTierRuntimeStatus {
+            running,
+            elevated_supervisor,
+            version: None,
+            virtual_ipv4: None,
+            hostname: None,
+            network_name: cfg.easytier.network_name,
+            has_secret,
+            nat_type: "Unknown".to_string(),
+            peer_count: 0,
+            rpc_port: cfg.easytier.rpc_port,
+            connectors,
+            last_error,
+        };
     }
 
     EasyTierRuntimeStatus {
@@ -1475,6 +1492,7 @@ async fn build_easytier_status(state: &AppRuntimeState) -> EasyTierRuntimeStatus
         nat_type: "Unknown".to_string(),
         peer_count: 0,
         rpc_port: cfg.easytier.rpc_port,
+        connectors: Vec::new(),
         last_error,
     }
 }
@@ -1545,6 +1563,7 @@ pub fn import_easytier_invite_cmd(
         next.network_mode = NetworkMode::Easytier;
         next.easytier.network_name = payload.network_name;
         next.easytier.public_nodes = payload.public_nodes;
+        next.easytier.private_mode = false;
         next.easytier.enabled = true;
         save_config(&next)?;
         *cfg = next.clone();
@@ -1579,7 +1598,7 @@ pub fn save_easytier_config_cmd(
         }
     }
     if clean_nodes.is_empty() {
-        clean_nodes.push(DEFAULT_PUBLIC_NODE.to_string());
+        clean_nodes = default_public_nodes();
     }
 
     if let Some(sec) = network_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1653,9 +1672,9 @@ pub async fn toggle_easytier_cmd(
         let _ = app.emit("config://updated", &next);
     }
 
-    // 最多等待 4 秒让 DHCP 分配虚拟 IP 并立即重绑 Host Agent
+    // 最多等待 8 秒让公共节点握手与 DHCP 分配虚拟 IP（实测通常 3-4 秒完成），就绪后立即重绑 Host Agent
     if let Some(cli) = easytier_cli_for_core(PathBuf::from(&core_exe).as_path()) {
-        for _ in 0..8 {
+        for _ in 0..16 {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             if let Ok(ip) = crate::easytier::status::get_self_ipv4(&cli, cfg.easytier.rpc_port).await
             {

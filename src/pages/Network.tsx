@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   ClipboardPaste,
   Copy,
@@ -9,11 +10,17 @@ import {
   Globe,
   Power,
   RefreshCw,
+  RotateCcw,
   Save,
   ShieldCheck,
   Wifi,
 } from "lucide-react";
-import { api, isTauriRuntime, type NetworkMode } from "@/api/tauri";
+import {
+  api,
+  DEFAULT_EASYTIER_PUBLIC_NODES,
+  isTauriRuntime,
+  type NetworkMode,
+} from "@/api/tauri";
 import { useAppStore } from "@/stores/appStore";
 
 export function Network() {
@@ -32,19 +39,35 @@ export function Network() {
   const [networkSecret, setNetworkSecret] = useState("");
   const [showSecret, setShowSecret] = useState(false);
   const [publicNodesText, setPublicNodesText] = useState(
-    "tcp://public.easytier.top:11010"
+    DEFAULT_EASYTIER_PUBLIC_NODES.join("\n")
   );
   const [virtualIpv4, setVirtualIpv4] = useState("");
   const [latencyFirst, setLatencyFirst] = useState(true);
   const [enableKcp, setEnableKcp] = useState(false);
-  const [privateMode, setPrivateMode] = useState(true);
+  const [privateMode, setPrivateMode] = useState(false);
 
   const [inviteInput, setInviteInput] = useState("");
   const [busy, setBusy] = useState(false);
 
+  const mode: NetworkMode = config?.network_mode ?? "easytier";
+  const running = easytierStatus?.running ?? false;
+  const hasVirtualIp = Boolean(easytierStatus?.virtual_ipv4);
+  const connectors = easytierStatus?.connectors ?? [];
+  const connectedCount = connectors.filter((c) => c.status === "connected").length;
+
   useEffect(() => {
     refreshEasyTierStatus();
   }, []);
+
+  // 运行期间自动轮询：未拿到虚拟 IP 时每 2 秒刷新，拿到后每 5 秒刷新以同步节点与对端状态
+  useEffect(() => {
+    if (mode !== "easytier" || !running) return;
+    const intervalMs = hasVirtualIp ? 5000 : 2000;
+    const timer = window.setInterval(() => {
+      refreshEasyTierStatus();
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [mode, running, hasVirtualIp, refreshEasyTierStatus]);
 
   useEffect(() => {
     if (!config) return;
@@ -52,7 +75,7 @@ export function Network() {
     setPublicNodesText(
       (config.easytier.public_nodes.length > 0
         ? config.easytier.public_nodes
-        : ["tcp://public.easytier.top:11010"]
+        : DEFAULT_EASYTIER_PUBLIC_NODES
       ).join("\n")
     );
     setVirtualIpv4(config.easytier.virtual_ipv4 || "");
@@ -60,9 +83,6 @@ export function Network() {
     setEnableKcp(config.easytier.enable_kcp_proxy);
     setPrivateMode(config.easytier.private_mode);
   }, [config]);
-
-  const mode: NetworkMode = config?.network_mode ?? "easytier";
-  const running = easytierStatus?.running ?? false;
 
   const parseNodes = () =>
     publicNodesText
@@ -159,18 +179,23 @@ export function Network() {
     }
   };
 
-  const handleSaveAndToggle = async (startAfter: boolean) => {
+  const handleSaveAndToggle = async (
+    startAfter: boolean,
+    override?: { publicNodes?: string[]; privateMode?: boolean }
+  ) => {
     setBusy(true);
     try {
+      const nextNodes = override?.publicNodes ?? parseNodes();
+      const nextPrivate = override?.privateMode ?? privateMode;
       if (isTauriRuntime()) {
         const saved = await api.saveEasyTierConfig({
           networkName,
           networkSecret: networkSecret || undefined,
-          publicNodes: parseNodes(),
+          publicNodes: nextNodes,
           virtualIpv4,
           latencyFirst,
           enableKcpProxy: enableKcp,
-          privateMode,
+          privateMode: nextPrivate,
           enabled: startAfter || running,
         });
         applyConfig(saved);
@@ -188,6 +213,19 @@ export function Network() {
       pushToast("error", `保存失败: ${String(err)}`);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleRestoreRecommendedNodes = async (reconnectNow: boolean) => {
+    setPublicNodesText(DEFAULT_EASYTIER_PUBLIC_NODES.join("\n"));
+    setPrivateMode(false);
+    if (reconnectNow) {
+      await handleSaveAndToggle(true, {
+        publicNodes: DEFAULT_EASYTIER_PUBLIC_NODES,
+        privateMode: false,
+      });
+    } else {
+      pushToast("info", "已填入推荐公共节点并关闭私服限制，请点击「保存并立即连接」生效");
     }
   };
 
@@ -306,7 +344,12 @@ export function Network() {
                       : "bg-chrome-400"
                   }`}
                 />
-                {easytierStatus?.virtual_ipv4 ?? (running ? "DHCP 分配中..." : "未连接")}
+                {easytierStatus?.virtual_ipv4 ??
+                  (running
+                    ? connectedCount > 0
+                      ? "DHCP 分配中（节点已连通）..."
+                      : "等待节点连通..."
+                    : "未连接")}
               </div>
               <div className="mt-1 text-[11px] text-ink-400">
                 {easytierStatus?.version ?? "内置 EasyTier 绿色核心"}
@@ -340,6 +383,90 @@ export function Network() {
               </div>
             </div>
           </div>
+
+          {/* Live Relay Connector Status & Diagnostic Banner */}
+          {running && (connectors.length > 0 || !hasVirtualIp) && (
+            <div
+              className={`rounded-2xl border p-4 ${
+                !hasVirtualIp && connectedCount === 0
+                  ? "border-amber-200 bg-amber-50/70"
+                  : "border-chrome-200 bg-white"
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-ink-900">
+                  {!hasVirtualIp && connectedCount === 0 ? (
+                    <AlertTriangle
+                      className="h-4 w-4 text-amber-600"
+                      strokeWidth={1.75}
+                    />
+                  ) : (
+                    <Wifi
+                      className="h-4 w-4 text-emerald-600"
+                      strokeWidth={1.75}
+                    />
+                  )}
+                  <span>
+                    公共 / 中继节点连通状态（{connectedCount}/{connectors.length} 已连通）
+                  </span>
+                </div>
+                {!hasVirtualIp && connectedCount === 0 && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleRestoreRecommendedNodes(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-[11px] font-semibold text-white transition hover:bg-amber-700 disabled:opacity-50"
+                  >
+                    <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
+                    恢复推荐公共节点并重连
+                  </button>
+                )}
+              </div>
+
+              {!hasVirtualIp && connectedCount === 0 && (
+                <p className="mt-2 text-xs leading-relaxed text-amber-800">
+                  {privateMode
+                    ? "当前开启了「自建同密钥私服模式」，EasyTier 会拒绝连接所有公共节点从而无法完成 DHCP 分配。请点击上方按钮一键关闭该项并切换至可用公共节点。"
+                    : "当前尚未连通任何公共或中继节点，EasyTier 需至少连通一个节点后才能分配 10.126.126.x 虚拟 IP。可点击上方按钮切换推荐节点，或在下方填入自建节点地址。"}
+                </p>
+              )}
+
+              {connectors.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap gap-2">
+                  {connectors.map((c) => {
+                    const isConn = c.status === "connected";
+                    const isTrying = c.status === "connecting";
+                    return (
+                      <span
+                        key={c.url}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11px] ${
+                          isConn
+                            ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                            : isTrying
+                            ? "border-amber-200 bg-amber-50 text-amber-700"
+                            : "border-rose-200 bg-rose-50 text-rose-700"
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            isConn
+                              ? "bg-emerald-500"
+                              : isTrying
+                              ? "bg-amber-500"
+                              : "bg-rose-500"
+                          }`}
+                        />
+                        {c.url}
+                        <span className="font-sans text-[10px] opacity-80">
+                          {isConn ? "已连接" : isTrying ? "连接中" : "未连通"}
+                        </span>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* 1-Click Invite Pair Card */}
           <div className="rounded-2xl border border-brand-100 bg-brand-50/50 p-5">
@@ -455,11 +582,21 @@ export function Network() {
               </div>
 
               <div>
-                <label className="mb-1 block text-xs font-medium text-ink-700">
-                  公共打洞 / 中继节点（每行一个，支持自建）
-                </label>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-ink-700">
+                    公共打洞 / 中继节点（每行一个，支持自建或发现地址）
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => handleRestoreRecommendedNodes(false)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-brand-600 hover:text-brand-700"
+                  >
+                    <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
+                    恢复推荐节点
+                  </button>
+                </div>
                 <textarea
-                  rows={2}
+                  rows={4}
                   value={publicNodesText}
                   onChange={(e) => setPublicNodesText(e.target.value)}
                   className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 font-mono text-xs text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
@@ -467,34 +604,42 @@ export function Network() {
               </div>
             </div>
 
-            <div className="mt-4 flex flex-wrap gap-5 border-t border-chrome-200 pt-4 text-xs text-ink-700">
-              <label className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={latencyFirst}
-                  onChange={(e) => setLatencyFirst(e.target.checked)}
-                  className="accent-brand-600"
-                />
-                低延迟优先路由（游戏串流推荐）
-              </label>
-              <label className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={privateMode}
-                  onChange={(e) => setPrivateMode(e.target.checked)}
-                  className="accent-brand-600"
-                />
-                私有安全模式（严格验证密钥，不替陌生网络转发）
-              </label>
-              <label className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={enableKcp}
-                  onChange={(e) => setEnableKcp(e.target.checked)}
-                  className="accent-brand-600"
-                />
-                启用 KCP 代理（弱网高丢包 Wi-Fi 可选）
-              </label>
+            <div className="mt-4 space-y-2 border-t border-chrome-200 pt-4 text-xs text-ink-700">
+              <div className="flex flex-wrap gap-5">
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={latencyFirst}
+                    onChange={(e) => setLatencyFirst(e.target.checked)}
+                    className="accent-brand-600"
+                  />
+                  低延迟优先路由（游戏串流推荐）
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={enableKcp}
+                    onChange={(e) => setEnableKcp(e.target.checked)}
+                    className="accent-brand-600"
+                  />
+                  启用 KCP 代理（弱网高丢包 Wi-Fi 可选）
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={privateMode}
+                    onChange={(e) => setPrivateMode(e.target.checked)}
+                    className="accent-brand-600"
+                  />
+                  自建同密钥私服模式（使用公共节点请勿勾选）
+                </label>
+              </div>
+              {privateMode && (
+                <div className="flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-800">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                  注意：开启此项会拒绝一切异网公共节点，仅适用于你自己搭建且配置了相同房间密钥的私有中转服。
+                </div>
+              )}
             </div>
 
             <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-chrome-200 pt-4">

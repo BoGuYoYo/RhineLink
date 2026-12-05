@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import {
   api,
+  DEFAULT_EASYTIER_PUBLIC_NODES,
   isTauriRuntime,
   type AppConfig,
   type DetectedTools,
@@ -95,7 +96,7 @@ function createDevPreviewState(): Partial<AppStore> | null {
   if (params.get("preview") !== "demo") return null;
 
   const demoConfig: AppConfig = {
-    version: 1,
+    version: 2,
     role: ["host", "client"],
     autostart: true,
     language: "zh-CN",
@@ -106,12 +107,12 @@ function createDevPreviewState(): Partial<AppStore> | null {
     easytier: {
       enabled: true,
       network_name: "rhine-home702",
-      public_nodes: ["tcp://public.easytier.top:11010"],
+      public_nodes: [...DEFAULT_EASYTIER_PUBLIC_NODES],
       virtual_ipv4: "",
       rpc_port: 15898,
       latency_first: true,
       enable_kcp_proxy: false,
-      private_mode: true,
+      private_mode: false,
     },
     github_mirror: "",
     paths: {
@@ -323,6 +324,10 @@ function createDevPreviewState(): Partial<AppStore> | null {
     nat_type: "PortRestricted",
     peer_count: 3,
     rpc_port: 15898,
+    connectors: [
+      { url: DEFAULT_EASYTIER_PUBLIC_NODES[0], status: "connected" },
+      { url: DEFAULT_EASYTIER_PUBLIC_NODES[1], status: "connected" },
+    ],
     last_error: null,
   };
 
@@ -590,14 +595,27 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const status = await api.toggleEasyTier(start);
       set({ easytierStatus: status });
       await Promise.all([get().refreshDevices(), get().refreshHostInfo()]);
-      get().pushToast(
-        "success",
-        start
-          ? `EasyTier 组网已启动${
-              status.virtual_ipv4 ? ` (${status.virtual_ipv4})` : ""
-            }`
-          : "EasyTier 组网已停止，虚拟网卡已自动清理"
-      );
+      const connCount = (status.connectors ?? []).filter(
+        (c) => c.status === "connected"
+      ).length;
+      if (!start) {
+        get().pushToast("success", "EasyTier 组网已停止，虚拟网卡已自动清理");
+      } else if (status.virtual_ipv4) {
+        get().pushToast(
+          "success",
+          `EasyTier 组网已就绪（虚拟 IP: ${status.virtual_ipv4}，已连通 ${connCount} 个节点）`
+        );
+      } else if (connCount > 0) {
+        get().pushToast(
+          "info",
+          `EasyTier 已连通 ${connCount} 个公共节点，正在分配虚拟 IP...`
+        );
+      } else {
+        get().pushToast(
+          "warn",
+          "EasyTier 已启动，但公共节点暂未连通（DHCP 无法分配 IP），请查看节点状态或点击「恢复推荐公共节点」"
+        );
+      }
       return true;
     } catch (err) {
       get().pushToast("error", `切换 EasyTier 失败: ${String(err)}`);

@@ -483,11 +483,11 @@ fn restart_sunshine_service_cmd() -> AppResult<()> {
 }
 
 fn apply_firewall_rules(allow_lan: bool, agent_port: u16) -> AppResult<()> {
-    // 同时放行内置 EasyTier 默认虚拟子网 (10.126.126.0/24) 与 Tailscale CGNAT (100.64.0.0/10)
+    // 同时放行内置 EasyTier 虚拟子网 (10.126.0.0/16，含默认 DHCP 10.126.126.0/24) 与 Tailscale CGNAT (100.64.0.0/10)
     let remote_ip = if allow_lan {
-        "10.126.126.0/24,100.64.0.0/10,LocalSubnet"
+        "10.126.0.0/16,100.64.0.0/10,LocalSubnet"
     } else {
-        "10.126.126.0/24,100.64.0.0/10"
+        "10.126.0.0/16,100.64.0.0/10"
     };
 
     let rules = [

@@ -12,8 +12,37 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
-pub const DEFAULT_PUBLIC_NODE: &str = "tcp://public.easytier.top:11010";
+/// 经实测可用的默认公共发现/中继节点池（仅用于 NAT 打洞与握手，端到端流量由房间密钥 AES-GCM 加密）
+pub const DEFAULT_PUBLIC_NODES: &[&str] = &[
+    "tcp://et1.fuis.top:11010",
+    "tcp://et-cn-02.kivotos.online:11010",
+    "tcp://easytier.weiai.org.cn:11010",
+    "tcp://net.vpspersonxu.xyz:11010",
+];
 pub const DEFAULT_RPC_PORT: u16 = 15898;
+
+pub fn default_public_nodes() -> Vec<String> {
+    DEFAULT_PUBLIC_NODES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// 判断节点地址是否属于已失效的早期默认官方公共节点（用于旧版 v1 配置自动迁移）
+pub fn is_legacy_broken_public_node(uri: &str) -> bool {
+    let lower = uri.trim().to_ascii_lowercase();
+    lower.contains("public.easytier.top")
+        || lower.contains("public.easytier.cn")
+        || lower.contains("public2.easytier.cn")
+        || lower.contains("public.easytier.net")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EasyTierConnectorStatus {
+    pub url: String,
+    /// "connected" | "connecting" | "disconnected"
+    pub status: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EasyTierRuntimeStatus {
@@ -27,6 +56,8 @@ pub struct EasyTierRuntimeStatus {
     pub nat_type: String,
     pub peer_count: usize,
     pub rpc_port: u16,
+    #[serde(default)]
+    pub connectors: Vec<EasyTierConnectorStatus>,
     pub last_error: Option<String>,
 }
 
@@ -149,29 +180,37 @@ pub fn validate_peer_uri(uri: &str) -> AppResult<String> {
             "公共节点地址包含非法字符: {trimmed}"
         )));
     }
-    let allowed_schemes = [
-        "tcp://",
-        "udp://",
-        "ws://",
-        "wss://",
-        "wg://",
-        "quic://",
-        "faketcp://",
-    ];
-    let Some(rest) = allowed_schemes
+    let port_required_schemes = ["tcp://", "udp://", "wg://", "quic://", "faketcp://"];
+    let optional_port_schemes = ["ws://", "wss://", "https://", "txt://", "srv://"];
+
+    if let Some(rest) = port_required_schemes
         .iter()
         .find_map(|s| trimmed.strip_prefix(s))
-    else {
-        return Err(AppError::InvalidInput(format!(
-            "节点协议不支持（需以 tcp:// udp:// wss:// 等开头）: {trimmed}"
-        )));
-    };
-    if !rest.contains(':') || rest.starts_with(':') || rest.ends_with(':') {
-        return Err(AppError::InvalidInput(format!(
-            "节点地址必须包含主机名与端口: {trimmed}"
-        )));
+    {
+        if !rest.contains(':') || rest.starts_with(':') || rest.ends_with(':') {
+            return Err(AppError::InvalidInput(format!(
+                "节点地址必须包含主机名与端口: {trimmed}"
+            )));
+        }
+        return Ok(trimmed.to_string());
     }
-    Ok(trimmed.to_string())
+
+    if let Some(rest) = optional_port_schemes
+        .iter()
+        .find_map(|s| trimmed.strip_prefix(s))
+    {
+        let host = rest.split('/').next().unwrap_or("");
+        if host.is_empty() || host.starts_with(':') || host.ends_with(':') {
+            return Err(AppError::InvalidInput(format!(
+                "节点地址缺少有效主机名: {trimmed}"
+            )));
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    Err(AppError::InvalidInput(format!(
+        "节点协议不支持（需以 tcp:// udp:// wss:// https:// 等开头）: {trimmed}"
+    )))
 }
 
 /// 校验可选静态虚拟 IPv4（留空表示启用 DHCP 自动分配，非空必须为私网 IPv4 或 CIDR）
@@ -233,7 +272,7 @@ pub fn encode_invite_code(payload: &EasyTierInvitePayload) -> AppResult<String> 
         network_name: payload.network_name.trim().to_string(),
         network_secret: payload.network_secret.trim().to_string(),
         public_nodes: if clean_nodes.is_empty() {
-            vec![DEFAULT_PUBLIC_NODE.to_string()]
+            default_public_nodes()
         } else {
             clean_nodes
         },
@@ -267,7 +306,7 @@ pub fn decode_invite_code(code: &str) -> AppResult<EasyTierInvitePayload> {
         network_name: payload.network_name.trim().to_string(),
         network_secret: payload.network_secret.trim().to_string(),
         public_nodes: if nodes.is_empty() {
-            vec![DEFAULT_PUBLIC_NODE.to_string()]
+            default_public_nodes()
         } else {
             nodes
         },
@@ -323,7 +362,7 @@ pub fn render_easytier_toml(
 
     let mut peers = Vec::new();
     let raw_nodes = if cfg.public_nodes.is_empty() {
-        vec![DEFAULT_PUBLIC_NODE.to_string()]
+        default_public_nodes()
     } else {
         cfg.public_nodes.clone()
     };
@@ -392,7 +431,10 @@ mod tests {
         assert!(validate_network_secret("StrongSecret-2026").is_ok());
 
         assert!(validate_peer_uri("http://evil.example:80").is_err());
-        assert!(validate_peer_uri("tcp://public.easytier.top:11010").is_ok());
+        assert!(validate_peer_uri("tcp://et1.fuis.top:11010").is_ok());
+        assert!(validate_peer_uri("wss://relay.example.com").is_ok());
+        assert!(validate_peer_uri("https://discovery.example.com/nodes").is_ok());
+        assert!(validate_peer_uri("txt://et.example.com").is_ok());
 
         assert!(validate_virtual_ipv4_opt("8.8.8.8/24").is_err());
         assert_eq!(
@@ -402,12 +444,17 @@ mod tests {
         assert_eq!(validate_virtual_ipv4_opt("").unwrap(), None);
 
         let mut cfg = EasyTierConfig::default();
+        assert!(
+            !cfg.private_mode,
+            "默认必须关闭 private_mode，否则会拒绝所有公共发现/中继节点"
+        );
         cfg.network_name = "rhine-demo".to_string();
         let toml_out = render_easytier_toml(&cfg, "SecretKey-9999", "DESKTOP-702").unwrap();
         assert!(toml_out.contains("network_name = \"rhine-demo\""));
         assert!(toml_out.contains("dhcp = true"));
+        assert!(toml_out.contains("private_mode = false"));
         assert!(toml_out.contains("dev_name = \"RhineLinkET\""));
-        assert!(toml_out.contains("tcp://public.easytier.top:11010"));
+        assert!(toml_out.contains("tcp://et1.fuis.top:11010"));
     }
 
     #[test]
@@ -416,7 +463,7 @@ mod tests {
         let code = encode_invite_code(&EasyTierInvitePayload {
             network_name: room.clone(),
             network_secret: secret.clone(),
-            public_nodes: vec![DEFAULT_PUBLIC_NODE.to_string()],
+            public_nodes: default_public_nodes(),
         })
         .unwrap();
         assert!(code.starts_with("rhinelink-et://"));

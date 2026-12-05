@@ -123,7 +123,7 @@ describe("Light Desktop Workspace (Sidebar + Devices Hero)", () => {
       selectedDeviceIp: "100.99.15.25",
       devicesViewMode: "detail",
       config: {
-        version: 1,
+        version: 2,
         role: ["host", "client"],
         autostart: false,
         language: "zh-CN",
@@ -134,12 +134,12 @@ describe("Light Desktop Workspace (Sidebar + Devices Hero)", () => {
         easytier: {
           enabled: true,
           network_name: "rhine-demo",
-          public_nodes: ["tcp://public.easytier.top:11010"],
+          public_nodes: ["tcp://et1.fuis.top:11010"],
           virtual_ipv4: "",
           rpc_port: 15898,
           latency_first: true,
           enable_kcp_proxy: false,
-          private_mode: true,
+          private_mode: false,
         },
         github_mirror: "",
         paths: { easytier: "", tailscale: "", sunshine: "", moonlight: "" },
@@ -270,7 +270,25 @@ describe("Light Desktop Workspace (Sidebar + Devices Hero)", () => {
     expect(screen.getByRole("heading", { name: "全部设备" })).toBeInTheDocument();
   });
 
-  it("renders EasyTier zero-install network settings and room pairing controls", () => {
+  it("renders EasyTier zero-install network settings, connector telemetry, and recovery banner", () => {
+    useAppStore.setState({
+      easytierStatus: {
+        running: true,
+        elevated_supervisor: true,
+        version: "EasyTier 2.6.4",
+        virtual_ipv4: null,
+        hostname: "ZEPHYR",
+        network_name: "rhine-demo",
+        has_secret: true,
+        nat_type: "PortRestricted",
+        peer_count: 0,
+        rpc_port: 15898,
+        connectors: [
+          { url: "tcp://public.easytier.top:11010", status: "disconnected" },
+        ],
+        last_error: null,
+      },
+    });
     render(
       <MemoryRouter initialEntries={["/network"]}>
         <Network />
@@ -281,5 +299,8 @@ describe("Light Desktop Workspace (Sidebar + Devices Hero)", () => {
     expect(screen.getByText("EasyTier 内置绿色版")).toBeInTheDocument();
     expect(screen.getByText("生成随机房间")).toBeInTheDocument();
     expect(screen.getByText("粘贴口令并加入")).toBeInTheDocument();
+    expect(screen.getByText("等待节点连通...")).toBeInTheDocument();
+    expect(screen.getByText("恢复推荐公共节点并重连")).toBeInTheDocument();
+    expect(screen.getByText("未连通")).toBeInTheDocument();
   });
 });

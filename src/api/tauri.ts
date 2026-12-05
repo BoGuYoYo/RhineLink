@@ -8,6 +8,18 @@ export type DisplayMode = "fullscreen" | "borderless" | "windowed";
 export type CaptureSystemKeys = "never" | "fullscreen" | "always";
 export type AudioConfig = "stereo" | "5.1-surround" | "7.1-surround";
 
+export const DEFAULT_EASYTIER_PUBLIC_NODES: string[] = [
+  "tcp://et1.fuis.top:11010",
+  "tcp://et-cn-02.kivotos.online:11010",
+  "tcp://easytier.weiai.org.cn:11010",
+  "tcp://net.vpspersonxu.xyz:11010",
+];
+
+export interface EasyTierConnectorStatus {
+  url: string;
+  status: "connected" | "connecting" | "disconnected" | string;
+}
+
 export interface EasyTierConfig {
   enabled: boolean;
   network_name: string;
@@ -30,6 +42,7 @@ export interface EasyTierRuntimeStatus {
   nat_type: string;
   peer_count: number;
   rpc_port: number;
+  connectors: EasyTierConnectorStatus[];
   last_error: string | null;
 }
 
