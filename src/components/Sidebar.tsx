@@ -1,43 +1,81 @@
-import { useState } from "react";
-import { NavLink, useLocation, useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import {
   Activity,
-  ChevronDown,
-  ChevronUp,
   FolderSync,
   Globe,
   LayoutGrid,
-  Monitor,
+  RefreshCw,
   Server,
   Settings,
   Sliders,
-  Wrench,
 } from "lucide-react";
+import { motion } from "motion/react";
+import { clsx } from "clsx";
 import { useAppStore } from "@/stores/appStore";
+import { SPRING_SNAPPY, motionTransition } from "@/components/ui";
 
-function WindowsDeviceIcon({ online }: { online: boolean }) {
+function BrandMark() {
   return (
-    <span
-      className={`relative flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] ${
-        online ? "bg-brand-50 text-brand-500" : "bg-chrome-200 text-ink-400"
-      }`}
+    <svg viewBox="0 0 28 28" className="h-[18px] w-[18px] shrink-0" aria-hidden="true">
+      <defs>
+        <linearGradient id="rl-sb-a" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#38BDF8" />
+          <stop offset="100%" stopColor="#2563EB" />
+        </linearGradient>
+        <linearGradient id="rl-sb-b" x1="0" y1="1" x2="1" y2="0">
+          <stop offset="0%" stopColor="#1D4ED8" />
+          <stop offset="100%" stopColor="#60A5FA" />
+        </linearGradient>
+      </defs>
+      <polygon points="3,7 14,3 14,15 5,19" fill="url(#rl-sb-a)" />
+      <polygon points="14,13 25,9 23,21 14,25" fill="url(#rl-sb-b)" />
+    </svg>
+  );
+}
+
+/** 静态分组小标 —— 取消手风琴：分组本身不需交互，不该有开关 */
+function GroupLabel({ children }: { children: string }) {
+  return (
+    <div className="px-3 pb-1 pt-4 text-caption font-medium uppercase tracking-[0.04em] text-ink-400">
+      {children}
+    </div>
+  );
+}
+
+/** 侧栏条目：选中态用 layoutId 连续滑动，而非硬切 */
+function Item({
+  active,
+  onClick,
+  icon,
+  label,
+  trailing,
+}: {
+  active: boolean;
+  onClick: () => void;
+  icon?: React.ReactNode;
+  label: string;
+  trailing?: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={clsx(
+        "press relative flex h-8 w-full items-center gap-2 rounded-control px-2 text-left text-body",
+        active ? "font-medium text-ink-900" : "text-ink-700 hover:bg-black/[0.04]"
+      )}
     >
-      <svg
-        viewBox="0 0 16 16"
-        className="h-3.5 w-3.5 fill-current"
-        aria-hidden="true"
-      >
-        <rect x="2" y="2" width="5.2" height="5.2" rx="0.8" />
-        <rect x="8.8" y="2" width="5.2" height="5.2" rx="0.8" />
-        <rect x="2" y="8.8" width="5.2" height="5.2" rx="0.8" />
-        <rect x="8.8" y="8.8" width="5.2" height="5.2" rx="0.8" />
-      </svg>
-      <span
-        className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border-[1.5px] border-chrome-100 ${
-          online ? "bg-emerald-500" : "bg-ink-400/60"
-        }`}
-      />
-    </span>
+      {active && (
+        <motion.span
+          layoutId="sidebar-selection"
+          transition={motionTransition(SPRING_SNAPPY)}
+          className="absolute inset-0 rounded-control bg-white shadow-control"
+        />
+      )}
+      {icon && <span className="relative z-10 flex h-4 w-4 shrink-0 items-center justify-center text-ink-500">{icon}</span>}
+      <span className="relative z-10 min-w-0 flex-1 truncate">{label}</span>
+      {trailing && <span className="relative z-10 shrink-0">{trailing}</span>}
+    </button>
   );
 }
 
@@ -49,15 +87,14 @@ export function Sidebar() {
     tailscale,
     easytierStatus,
     hostInfo,
+    pendingTrusts,
     selectedDeviceIp,
     devicesViewMode,
+    loadingDevices,
     selectDevice,
     setDevicesViewMode,
+    refreshDevices,
   } = useAppStore();
-
-  const [devicesOpen, setDevicesOpen] = useState(true);
-  const [toolsOpen, setToolsOpen] = useState(true);
-  const [hostOpen, setHostOpen] = useState(true);
 
   const peers = tailscale?.peers ?? [];
   const selfNode = tailscale?.self_node;
@@ -68,302 +105,175 @@ export function Sidebar() {
       ? Boolean(easytierStatus?.running || tailscale?.logged_in)
       : Boolean(tailscale?.logged_in);
 
-  const footerIpLabel =
+  const netIp =
     networkMode === "easytier"
       ? easytierStatus?.virtual_ipv4 ||
-        (selfNode?.ip4 && selfNode.ip4 !== "0.0.0.0" ? selfNode.ip4 : null) ||
-        (easytierStatus?.running ? "EasyTier 分配中..." : "EasyTier 未连接")
+        (selfNode?.ip4 && selfNode.ip4 !== "0.0.0.0" ? selfNode.ip4 : null)
       : networkMode === "direct"
-      ? "局域网直连模式"
-      : selfNode?.ip4 ?? "Tailscale 未连接";
+      ? null
+      : selfNode?.ip4 ?? null;
 
-  const handleSelectPeer = (ip: string) => {
+  const netLabel =
+    networkMode === "direct"
+      ? "局域网"
+      : netIp ?? (netOnline ? "已连接" : "未连接");
+
+  const selectPeer = (ip: string) => {
     selectDevice(ip);
-    if (!isDevicesRoute) {
-      navigate("/");
-    }
+    if (!isDevicesRoute) navigate("/");
   };
 
-  const handleSelectAllDevices = () => {
+  const selectAll = () => {
     setDevicesViewMode("all");
-    if (!isDevicesRoute) {
-      navigate("/");
-    }
+    if (!isDevicesRoute) navigate("/");
   };
+
+  const navItems = [
+    { to: "/network", label: "组网", icon: Globe, dot: netOnline },
+    { to: "/profiles", label: "预设", icon: Sliders, dot: null },
+    { to: "/transfer", label: "传输", icon: FolderSync, dot: null },
+    { to: "/diagnostics", label: "诊断", icon: Activity, dot: null },
+  ];
 
   return (
-    <aside className="flex w-[228px] shrink-0 select-none flex-col bg-chrome-100 text-ink-700">
-      <div className="flex-1 overflow-y-auto px-2.5 pb-4 pt-2">
-        {/* Section 1: 我的设备 */}
-        <div>
-          <button
-            type="button"
-            onClick={() => setDevicesOpen((v) => !v)}
-            className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium text-ink-900 transition hover:bg-chrome-200/70"
-          >
-            <span className="flex items-center gap-2">
-              <Monitor className="h-4 w-4 text-ink-700" strokeWidth={1.75} />
-              <span>我的设备</span>
-            </span>
-            {devicesOpen ? (
-              <ChevronUp className="h-3.5 w-3.5 text-ink-400" strokeWidth={1.75} />
-            ) : (
-              <ChevronDown
-                className="h-3.5 w-3.5 text-ink-400"
-                strokeWidth={1.75}
-              />
-            )}
-          </button>
-
-          {devicesOpen && (
-            <div className="mt-0.5 space-y-0.5">
-              {peers.length === 0 ? (
-                <div className="px-8 py-2 text-xs text-ink-400">
-                  暂无在线组网设备
-                </div>
-              ) : (
-                peers.map((peer) => {
-                  const active =
-                    isDevicesRoute &&
-                    devicesViewMode === "detail" &&
-                    selectedDeviceIp === peer.ip4;
-                  return (
-                    <button
-                      key={peer.id}
-                      type="button"
-                      onClick={() => handleSelectPeer(peer.ip4)}
-                      className={`group relative flex w-full items-center gap-2.5 rounded-lg py-2 pl-7 pr-3 text-left text-[13px] transition ${
-                        active
-                          ? "bg-[#E7ECF3] font-medium text-ink-900"
-                          : "text-ink-700 hover:bg-chrome-200/70 hover:text-ink-900"
-                      }`}
-                    >
-                      {active && (
-                        <span className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-brand-600" />
-                      )}
-                      <WindowsDeviceIcon online={peer.online} />
-                      <span className="min-w-0 flex-1 truncate">
-                        {peer.hostname}
-                      </span>
-                    </button>
-                  );
-                })
-              )}
-
-              <button
-                type="button"
-                onClick={handleSelectAllDevices}
-                className={`relative mt-1 flex w-full items-center gap-2.5 rounded-lg py-2 pl-7 pr-3 text-left text-[13px] transition ${
-                  isDevicesRoute && devicesViewMode === "all"
-                    ? "bg-[#E7ECF3] font-medium text-ink-900"
-                    : "text-ink-700 hover:bg-chrome-200/70 hover:text-ink-900"
-                }`}
-              >
-                {isDevicesRoute && devicesViewMode === "all" && (
-                  <span className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-brand-600" />
-                )}
-                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-brand-50 text-brand-600">
-                  <LayoutGrid className="h-3.5 w-3.5" strokeWidth={1.75} />
-                </span>
-                <span>全部设备</span>
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* Section 2: 串流与工具 */}
-        <div className="mt-3">
-          <button
-            type="button"
-            onClick={() => setToolsOpen((v) => !v)}
-            className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium text-ink-900 transition hover:bg-chrome-200/70"
-          >
-            <span className="flex items-center gap-2">
-              <Wrench className="h-4 w-4 text-ink-700" strokeWidth={1.75} />
-              <span>串流与工具</span>
-            </span>
-            {toolsOpen ? (
-              <ChevronUp className="h-3.5 w-3.5 text-ink-400" strokeWidth={1.75} />
-            ) : (
-              <ChevronDown
-                className="h-3.5 w-3.5 text-ink-400"
-                strokeWidth={1.75}
-              />
-            )}
-          </button>
-
-          {toolsOpen && (
-            <div className="mt-0.5 space-y-0.5">
-              {[
-                {
-                  to: "/network",
-                  label: "虚拟组网",
-                  icon: Globe,
-                  dot: netOnline,
-                },
-                { to: "/profiles", label: "场景预设", icon: Sliders, dot: null },
-                {
-                  to: "/transfer",
-                  label: "文件传输",
-                  icon: FolderSync,
-                  dot: null,
-                },
-                {
-                  to: "/diagnostics",
-                  label: "链路诊断",
-                  icon: Activity,
-                  dot: null,
-                },
-              ].map(({ to, label, icon: Icon, dot }) => (
-                <NavLink
-                  key={to}
-                  to={to}
-                  className={({ isActive }) =>
-                    `relative flex items-center justify-between gap-2 rounded-lg py-2 pl-7 pr-3 text-[13px] transition ${
-                      isActive
-                        ? "bg-[#E7ECF3] font-medium text-ink-900"
-                        : "text-ink-700 hover:bg-chrome-200/70 hover:text-ink-900"
-                    }`
-                  }
-                >
-                  {({ isActive }) => (
-                    <>
-                      {isActive && (
-                        <span className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-brand-600" />
-                      )}
-                      <span className="flex items-center gap-2.5">
-                        <span
-                          className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] ${
-                            isActive
-                              ? "bg-brand-600 text-white"
-                              : "bg-brand-50 text-brand-600"
-                          }`}
-                        >
-                          <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        </span>
-                        <span>{label}</span>
-                      </span>
-                      {dot !== null && (
-                        <span
-                          className={`h-2 w-2 rounded-full ${
-                            dot ? "bg-emerald-500" : "bg-chrome-400"
-                          }`}
-                        />
-                      )}
-                    </>
-                  )}
-                </NavLink>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* Section 3: 本机主机 */}
-        <div className="mt-3">
-          <button
-            type="button"
-            onClick={() => setHostOpen((v) => !v)}
-            className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium text-ink-900 transition hover:bg-chrome-200/70"
-          >
-            <span className="flex items-center gap-2">
-              <Server className="h-4 w-4 text-ink-700" strokeWidth={1.75} />
-              <span>本机主机</span>
-            </span>
-            {hostOpen ? (
-              <ChevronUp className="h-3.5 w-3.5 text-ink-400" strokeWidth={1.75} />
-            ) : (
-              <ChevronDown
-                className="h-3.5 w-3.5 text-ink-400"
-                strokeWidth={1.75}
-              />
-            )}
-          </button>
-
-          {hostOpen && (
-            <div className="mt-0.5 space-y-0.5">
-              <NavLink
-                to="/host"
-                className={({ isActive }) =>
-                  `relative flex items-center justify-between gap-2 rounded-lg py-2 pl-7 pr-3 text-[13px] transition ${
-                    isActive
-                      ? "bg-[#E7ECF3] font-medium text-ink-900"
-                      : "text-ink-700 hover:bg-chrome-200/70 hover:text-ink-900"
-                  }`
-                }
-              >
-                {({ isActive }) => (
-                  <>
-                    {isActive && (
-                      <span className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-brand-600" />
-                    )}
-                    <span className="flex items-center gap-2.5">
-                      <span
-                        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] ${
-                          isActive
-                            ? "bg-brand-600 text-white"
-                            : "bg-brand-50 text-brand-600"
-                        }`}
-                      >
-                        <Server className="h-3.5 w-3.5" strokeWidth={1.75} />
-                      </span>
-                      <span>被控端 Host</span>
-                    </span>
-                    <span
-                      className={`h-2 w-2 rounded-full ${
-                        hostInfo?.agent_running
-                          ? "bg-emerald-500"
-                          : "bg-chrome-400"
-                      }`}
-                      title={
-                        hostInfo?.agent_running
-                          ? "Host Agent 运行中"
-                          : "Host Agent 已停止"
-                      }
-                    />
-                  </>
-                )}
-              </NavLink>
-            </div>
-          )}
-        </div>
+    <aside className="material-sidebar flex w-[216px] shrink-0 select-none flex-col border-r border-black/[0.06] text-ink-700">
+      {/* 品牌 + 刷新：页面级操作已下沉到各页，此处只留全局刷新 */}
+      <div className="flex h-12 shrink-0 items-center justify-between px-3">
+        <button
+          type="button"
+          onClick={() => navigate("/")}
+          className="press flex items-center gap-2 rounded-control px-1 py-1"
+        >
+          <BrandMark />
+          <span className="text-body font-semibold tracking-[-0.01em] text-ink-900">
+            RhineLink
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => refreshDevices()}
+          disabled={loadingDevices}
+          aria-label="刷新设备"
+          title="刷新设备"
+          className="press flex h-6 w-6 items-center justify-center rounded-control text-ink-500 hover:bg-black/[0.05] hover:text-ink-900 disabled:opacity-40"
+        >
+          <RefreshCw
+            className={clsx("h-3.5 w-3.5", loadingDevices && "animate-spin")}
+            strokeWidth={2}
+          />
+        </button>
       </div>
 
-      {/* Bottom pinned footer matching reference */}
-      <div className="border-t border-chrome-200/90 px-2.5 py-2.5">
+      <nav className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+        <GroupLabel>设备</GroupLabel>
+        {peers.length === 0 ? (
+          <p className="px-3 py-1.5 text-caption text-ink-400">暂无在线设备</p>
+        ) : (
+          peers.map((peer) => {
+            const active =
+              isDevicesRoute && devicesViewMode === "detail" && selectedDeviceIp === peer.ip4;
+            return (
+              <Item
+                key={peer.id}
+                active={active}
+                onClick={() => selectPeer(peer.ip4)}
+                icon={
+                  <span
+                    className={clsx(
+                      "h-2 w-2 rounded-full",
+                      peer.online ? "bg-system-green" : "bg-chrome-400"
+                    )}
+                  />
+                }
+                label={peer.hostname}
+                trailing={
+                  peer.online && peer.latency_ms != null ? (
+                    <span className="text-caption text-ink-400 tabular-nums">
+                      {peer.latency_ms}ms
+                    </span>
+                  ) : null
+                }
+              />
+            );
+          })
+        )}
+        <Item
+          active={isDevicesRoute && devicesViewMode === "all"}
+          onClick={selectAll}
+          icon={<LayoutGrid className="h-3.5 w-3.5" strokeWidth={2} />}
+          label="全部设备"
+        />
+
+        <GroupLabel>工具</GroupLabel>
+        {navItems.map(({ to, label, icon: Icon, dot }) => (
+          <Item
+            key={to}
+            active={location.pathname === to}
+            onClick={() => navigate(to)}
+            icon={<Icon className="h-3.5 w-3.5" strokeWidth={2} />}
+            label={label}
+            trailing={
+              dot === null ? undefined : (
+                <span
+                  className={clsx(
+                    "h-1.5 w-1.5 rounded-full",
+                    dot ? "bg-system-green" : "bg-chrome-400"
+                  )}
+                />
+              )
+            }
+          />
+        ))}
+
+        <GroupLabel>本机</GroupLabel>
+        <Item
+          active={location.pathname === "/host"}
+          onClick={() => navigate("/host")}
+          icon={<Server className="h-3.5 w-3.5" strokeWidth={2} />}
+          label="被控端"
+          trailing={
+            <span className="flex items-center gap-1.5">
+              {pendingTrusts.length > 0 && (
+                <span className="flex h-4 min-w-[16px] items-center justify-center rounded-pill bg-system-red px-1 text-[10px] font-semibold text-white tabular-nums">
+                  {pendingTrusts.length}
+                </span>
+              )}
+              <span
+                className={clsx(
+                  "h-1.5 w-1.5 rounded-full",
+                  hostInfo?.agent_running ? "bg-system-green" : "bg-chrome-400"
+                )}
+                title={hostInfo?.agent_running ? "运行中" : "已停止"}
+              />
+            </span>
+          }
+        />
+        <Item
+          active={location.pathname === "/settings"}
+          onClick={() => navigate("/settings")}
+          icon={<Settings className="h-3.5 w-3.5" strokeWidth={2} />}
+          label="设置"
+        />
+      </nav>
+
+      {/* 底部状态胶囊：点击直达组网页，只显示 绿点 + IP */}
+      <div className="shrink-0 px-2 pb-3 pt-1">
         <button
           type="button"
           onClick={() => navigate("/network")}
-          className="mb-1.5 flex w-full items-center justify-between rounded-lg px-2.5 py-1 text-left text-[11px] text-ink-500 transition hover:bg-chrome-200/70 hover:text-ink-900"
-          title="点击管理虚拟组网状态"
+          title="管理虚拟组网"
+          className="press flex h-8 w-full items-center gap-2 rounded-control px-2 text-left hover:bg-black/[0.04]"
         >
-          <span className="truncate font-mono">{footerIpLabel}</span>
           <span
-            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-              netOnline ? "bg-emerald-500" : "bg-amber-400"
-            }`}
+            className={clsx(
+              "h-2 w-2 shrink-0 rounded-full",
+              netOnline ? "bg-system-green" : "bg-system-amber"
+            )}
           />
+          <span className="min-w-0 flex-1 truncate font-mono text-caption text-ink-500 tabular-nums">
+            {netLabel}
+          </span>
         </button>
-
-        <NavLink
-          to="/settings"
-          className={({ isActive }) =>
-            `relative flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] transition ${
-              isActive
-                ? "bg-[#E7ECF3] font-medium text-ink-900"
-                : "text-ink-700 hover:bg-chrome-200/70 hover:text-ink-900"
-            }`
-          }
-        >
-          {({ isActive }) => (
-            <>
-              {isActive && (
-                <span className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-brand-600" />
-              )}
-              <Settings className="h-4 w-4 text-ink-700" strokeWidth={1.75} />
-              <span>设置</span>
-            </>
-          )}
-        </NavLink>
       </div>
     </aside>
   );

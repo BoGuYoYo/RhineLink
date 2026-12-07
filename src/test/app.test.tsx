@@ -1,11 +1,15 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LatencyBadge } from "@/components/LatencyBadge";
+import { cn } from "@/components/ui";
 import { Sidebar } from "@/components/Sidebar";
 import { Devices } from "@/pages/Devices";
+import { Diagnostics } from "@/pages/Diagnostics";
 import { Network } from "@/pages/Network";
+import { Settings } from "@/pages/Settings";
 import { useAppStore } from "@/stores/appStore";
+import pkg from "../../package.json";
 
 describe("LatencyBadge", () => {
   it("renders direct latency cleanly", () => {
@@ -19,7 +23,7 @@ describe("LatencyBadge", () => {
     expect(screen.getByText(/直连 12ms/)).toBeInTheDocument();
   });
 
-  it("renders DERP relay warning badge", () => {
+  it("renders relay warning badge", () => {
     render(
       <LatencyBadge
         online={true}
@@ -27,7 +31,7 @@ describe("LatencyBadge", () => {
         latencyMs={76}
       />
     );
-    expect(screen.getByText(/DERP\(hkg\) 76ms/)).toBeInTheDocument();
+    expect(screen.getByText(/中继 76ms/)).toBeInTheDocument();
   });
 
   it("renders offline state", () => {
@@ -246,7 +250,7 @@ describe("Light Desktop Workspace (Sidebar + Devices Hero)", () => {
     });
   });
 
-  it("renders selected peer hero focus card, action dock, quick launch, and switches peer via sidebar", () => {
+  it("renders selected peer detail with one-click start, preset segments, and switches peer via sidebar", () => {
     render(
       <MemoryRouter initialEntries={["/"]}>
         <Sidebar />
@@ -255,28 +259,32 @@ describe("Light Desktop Workspace (Sidebar + Devices Hero)", () => {
     );
 
     expect(screen.getByRole("heading", { name: "702-25" })).toBeInTheDocument();
-    expect(screen.getByText("开始远程控制")).toBeInTheDocument();
-    expect(screen.getByText("办公模式")).toBeInTheDocument();
-    expect(screen.getByText("游戏模式")).toBeInTheDocument();
+    // 主路径：单一「开始控制」+ 预设分段胶囊（办公/游戏不再重复出现）
+    expect(screen.getByRole("button", { name: /开始控制/ })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "办公" })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "游戏" })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "弱网" })).toBeInTheDocument();
     expect(screen.getByText("快速启动")).toBeInTheDocument();
 
-    // Click PIN pairing button to open 4-digit PIN modal
-    fireEvent.click(screen.getByRole("button", { name: /PIN 配对/ }));
-    expect(screen.getByText(/首次连接需完成 Moonlight 配对/)).toBeInTheDocument();
-    expect(screen.getByText("4829")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "取消配对" }));
+    // 底部工具栏瘦身为 4 个功能键（侧栏也有「传输」入口，故按全部匹配断言）
+    expect(screen.getAllByRole("button", { name: /传输/ }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("button", { name: /测速/ }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("button", { name: /参数/ }).length).toBeGreaterThan(0);
+
+    // 已互信设备不再展示互信/配对入口
+    expect(screen.queryByRole("button", { name: /^互信$/ })).not.toBeInTheDocument();
 
     // Switch to offline peer via sidebar
     fireEvent.click(screen.getByRole("button", { name: /S-44/ }));
     expect(screen.getByRole("heading", { name: "S-44" })).toBeInTheDocument();
-    expect(screen.getByText("发送 WOL 远程唤醒")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /远程唤醒/ })).toBeInTheDocument();
 
     // Switch to all devices view
     fireEvent.click(screen.getByRole("button", { name: "全部设备" }));
     expect(screen.getByRole("heading", { name: "全部设备" })).toBeInTheDocument();
   });
 
-  it("renders EasyTier zero-install network settings, connector telemetry, and recovery banner", () => {
+  it("renders EasyTier network page with segmented modes, status strip, and stalled banner", () => {
     useAppStore.setState({
       easytierStatus: {
         running: true,
@@ -301,12 +309,169 @@ describe("Light Desktop Workspace (Sidebar + Devices Hero)", () => {
       </MemoryRouter>
     );
 
-    expect(screen.getByText("虚拟组网与免装穿透")).toBeInTheDocument();
-    expect(screen.getByText("EasyTier 内置绿色版")).toBeInTheDocument();
-    expect(screen.getByText("生成随机房间")).toBeInTheDocument();
-    expect(screen.getByText("粘贴口令并加入")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "虚拟组网" })).toBeInTheDocument();
+    // 模式切换为分段控件，不再是三张大卡片
+    expect(screen.getByRole("radio", { name: "EasyTier" })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "局域网" })).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Tailscale" })).toBeInTheDocument();
+
+    // 快速组网：生成 / 复制 + 单输入框加入
+    expect(screen.getByRole("button", { name: /生成房间/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /复制口令/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /加入/ })).toBeInTheDocument();
+
+    // 运行中但 0 节点连通 → 浮出提示条
     expect(screen.getByText("等待节点连通...")).toBeInTheDocument();
-    expect(screen.getByText("恢复推荐公共节点并重连")).toBeInTheDocument();
-    expect(screen.getByText("未连通")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /恢复推荐节点/ })).toBeInTheDocument();
+    // 连接器状态徽章（状态条与徽章都可能含「未连通」字样）
+    expect(screen.getAllByText(/未连通/).length).toBeGreaterThan(0);
+
+    // 高级参数默认折叠
+    expect(screen.getByRole("button", { name: /高级配置/ })).toHaveAttribute(
+      "aria-expanded",
+      "false"
+    );
+  });
+
+  it("switches preset segment without auto-connecting, opens power menu from dock, and avoids nested buttons in sidebar", () => {
+    const connectSpy = vi.fn().mockResolvedValue(true);
+    const origConnect = useAppStore.getState().connect;
+    useAppStore.setState({ connect: connectSpy });
+
+    try {
+      const { container, unmount } = render(
+        <MemoryRouter initialEntries={["/"]}>
+          <Sidebar />
+          <Devices />
+        </MemoryRouter>
+      );
+
+      // 侧栏不得存在 <a> 内嵌 <button>
+      expect(container.querySelectorAll("a button")).toHaveLength(0);
+
+      // 点击「游戏」仅切换预设选中态，不立即发起连接
+      const gameRadio = screen.getByRole("radio", { name: "游戏" });
+      fireEvent.click(gameRadio);
+      expect(gameRadio).toHaveAttribute("aria-checked", "true");
+      expect(connectSpy).not.toHaveBeenCalled();
+
+      // 点击「开始控制」才用刚选中的 "game" 发起连接
+      fireEvent.click(screen.getByRole("button", { name: /开始控制/ }));
+      expect(connectSpy).toHaveBeenCalledTimes(1);
+      expect(connectSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ hostIp: "100.99.15.25", profileId: "game" })
+      );
+
+      // 点击 Dock「电源」应弹出菜单（含锁屏/睡眠/重启/关机），而非直接执行锁屏
+      fireEvent.click(screen.getByRole("button", { name: "电源" }));
+      expect(screen.getByRole("menuitem", { name: "锁屏" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "关机" })).toBeInTheDocument();
+
+      unmount();
+    } finally {
+      useAppStore.setState({ connect: origConnect });
+    }
+  });
+
+  it("shows single trust action on untrusted peer and visible cancel button in PIN pair sheet", () => {
+    useAppStore.setState({
+      selectedDeviceIp: "100.99.15.38",
+      tailscale: {
+        ...useAppStore.getState().tailscale!,
+        peers: [
+          {
+            id: "p-untrusted",
+            hostname: "LAPTOP",
+            dns_name: "laptop.et",
+            ip4: "100.99.15.38",
+            os: "windows",
+            online: true,
+            is_self: false,
+            last_seen: null,
+            link: { kind: "direct", endpoint: "et" },
+            latency_ms: 15,
+            rhinelink: {
+              hostname: "LAPTOP",
+              version: "0.1.1",
+              sunshine_ready: true,
+              paired_with_client: false,
+              trusted: false,
+              capabilities: ["trust"],
+              mac_address: null,
+              gpu_name: null,
+            },
+          },
+        ],
+      },
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <Devices />
+      </MemoryRouter>
+    );
+
+    // 互信按钮只出现一次
+    expect(screen.getAllByRole("button", { name: /^互信$/ })).toHaveLength(1);
+
+    // 点击 PIN 配对后，弹窗中既有 4 位 PIN 码，也有显式「取消」按钮
+    fireEvent.click(screen.getByRole("button", { name: /PIN 配对/ }));
+    expect(screen.getByText("4829")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "取消" })).toBeInTheDocument();
+  });
+
+  it("displays summary and expandable detail for ok diagnostic items", () => {
+    useAppStore.setState({
+      diagnostics: {
+        generated_at: "2026-12-08T00:00:00Z",
+        items: [
+          {
+            id: "net",
+            title: "EasyTier 免装组网状态",
+            severity: "ok",
+            summary: "虚拟 IP: 10.126.126.12 · 延迟 8ms",
+            detail: "NAT: PortRestricted",
+            fix_action: null,
+            fix_label: null,
+          },
+        ],
+      },
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/diagnostics"]}>
+        <Diagnostics />
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText("虚拟 IP: 10.126.126.12 · 延迟 8ms")).toBeInTheDocument();
+    expect(screen.queryByText("NAT: PortRestricted")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /EasyTier 免装组网状态/ }));
+    expect(screen.getByText("NAT: PortRestricted")).toBeInTheDocument();
+  });
+
+  it("displays package app version (not config schema v2) and setup wizard trigger in Settings", () => {
+    useAppStore.setState({ showWizard: false });
+
+    render(
+      <MemoryRouter initialEntries={["/settings"]}>
+        <Settings />
+      </MemoryRouter>
+    );
+
+    expect(screen.getByText(`v${pkg.version}`)).toBeInTheDocument();
+    expect(screen.queryByText("v2")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "打开" }));
+    expect(useAppStore.getState().showWizard).toBe(true);
+  });
+
+  it("preserves text colors alongside custom font-size tokens in cn()", () => {
+    const merged = cn("bg-brand-600 text-white", "h-10 px-5 text-body rounded-group");
+    expect(merged).toContain("text-white");
+    expect(merged).toContain("text-body");
+    expect(cn("mb-5 flex", "mb-0")).toBe("flex mb-0");
+    expect(cn("text-brand-600", "text-system-red")).toBe("text-system-red");
   });
 });

@@ -1,21 +1,22 @@
 import { useEffect, useState } from "react";
 import {
-  Activity,
   AlertTriangle,
   Archive,
   CheckCircle2,
+  ChevronRight,
   RefreshCw,
-  Wrench,
   XCircle,
 } from "lucide-react";
 import { api, isTauriRuntime } from "@/api/tauri";
 import { useAppStore } from "@/stores/appStore";
+import { InsetGroup, PageHeader, SpringButton } from "@/components/ui";
 
 export function Diagnostics() {
   const { diagnostics, tailscale, runDiagnostics, pushToast } = useAppStore();
   const [targetIp, setTargetIp] = useState("");
   const [running, setRunning] = useState(false);
   const [fixingId, setFixingId] = useState<string | null>(null);
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
 
   const handleRun = async () => {
     setRunning(true);
@@ -24,16 +25,13 @@ export function Diagnostics() {
   };
 
   useEffect(() => {
-    if (!diagnostics && isTauriRuntime()) {
-      handleRun();
-    }
+    if (!diagnostics && isTauriRuntime()) handleRun();
   }, []);
 
   const handleFix = async (itemId: string, fixAction: string) => {
     setFixingId(itemId);
     try {
-      const msg = await api.applyDiagnosticFix(fixAction);
-      pushToast("success", msg);
+      pushToast("success", await api.applyDiagnosticFix(fixAction));
       await handleRun();
     } catch (err) {
       pushToast("error", String(err));
@@ -46,79 +44,76 @@ export function Diagnostics() {
     if (!diagnostics) return;
     try {
       const zipPath = await api.exportDiagnosticsBundle(diagnostics);
-      pushToast("success", `脱敏诊断包已导出至: ${zipPath}`);
+      pushToast("success", `已导出至 ${zipPath}`);
     } catch (err) {
-      pushToast("error", `导出诊断包失败: ${String(err)}`);
+      pushToast("error", String(err));
     }
   };
 
   const items = diagnostics?.items ?? [];
+  const okCount = items.filter((i) => i.severity === "ok").length;
+  const issueCount = items.length - okCount;
 
   return (
-    <div className="mx-auto max-w-4xl space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-[20px] font-bold tracking-tight text-ink-900">
-            一键链路与环境诊断
-          </h1>
-          <p className="mt-0.5 text-xs text-ink-500">
-            自动检测 EasyTier / 局域网 / Tailscale 穿透与 NAT 类型、Sunshine 运行状态、物理编码显卡锁定与端口冲突
-          </p>
-        </div>
+    <div className="mx-auto max-w-[720px] space-y-5">
+      <PageHeader
+        title="链路诊断"
+        actions={
+          <>
+            <SpringButton
+              variant="secondary"
+              disabled={!diagnostics}
+              onClick={handleExport}
+            >
+              <Archive className="h-3.5 w-3.5" strokeWidth={2} />
+              导出诊断包
+            </SpringButton>
+            <SpringButton variant="primary" disabled={running} onClick={handleRun}>
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${running ? "animate-spin" : ""}`}
+                strokeWidth={2}
+              />
+              {running ? "诊断中" : "诊断"}
+            </SpringButton>
+          </>
+        }
+      />
 
-        <div className="flex flex-wrap items-center gap-2">
+      <InsetGroup>
+        <div className="flex items-center justify-between gap-3 px-3.5 py-3">
+          <span className="text-body text-ink-900">
+            {items.length === 0 ? (
+              running ? (
+                "正在检查…"
+              ) : (
+                "尚未诊断"
+              )
+            ) : issueCount === 0 ? (
+              `${okCount} 项全部正常`
+            ) : (
+              <>
+                {okCount} 项正常 ·{" "}
+                <span className="font-medium text-[#B26A00]">{issueCount} 项需处理</span>
+              </>
+            )}
+          </span>
           <select
             value={targetIp}
             onChange={(e) => setTargetIp(e.target.value)}
-            className="rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 text-xs text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
+            className="h-8 rounded-control bg-chrome-100 px-2 text-body text-ink-900 focus:bg-white"
           >
-            <option value="">仅诊断本机环境</option>
+            <option value="">仅本机</option>
             {(tailscale?.peers ?? []).map((p) => (
               <option key={p.id} value={p.ip4}>
-                同时测速: {p.hostname} ({p.ip4})
+                {p.hostname}
               </option>
             ))}
           </select>
-
-          <button
-            type="button"
-            disabled={running}
-            onClick={handleRun}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-brand-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-brand-700 disabled:opacity-50"
-          >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${running ? "animate-spin" : ""}`}
-              strokeWidth={1.75}
-            />
-            {running ? "诊断中..." : "开始诊断"}
-          </button>
-
-          <button
-            type="button"
-            disabled={!diagnostics}
-            onClick={handleExport}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-chrome-300 bg-white px-3.5 py-2 text-xs font-medium text-ink-700 transition hover:border-brand-500 hover:text-brand-600 disabled:opacity-40"
-          >
-            <Archive className="h-3.5 w-3.5" strokeWidth={1.75} />
-            导出脱敏诊断包 (.zip)
-          </button>
         </div>
-      </div>
+      </InsetGroup>
 
-      {items.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-chrome-300 bg-chrome-50/70 p-12 text-center text-xs text-ink-500">
-          <Activity
-            className={`mx-auto mb-2.5 h-6 w-6 text-brand-600 ${
-              running ? "animate-pulse" : ""
-            }`}
-            strokeWidth={1.75}
-          />
-          {running
-            ? "正在收集本机运行环境与 Tailscale 网络指标..."
-            : "点击上方「开始诊断」检查本机 Tailscale 穿透、Sunshine 状态与硬件编码配置"}
-        </div>
-      ) : (
-        <div className="space-y-3">
+      {items.length > 0 && (
+        <InsetGroup>
           {items.map((item) => {
             const Icon =
               item.severity === "ok"
@@ -126,61 +121,72 @@ export function Diagnostics() {
                 : item.severity === "warn"
                 ? AlertTriangle
                 : XCircle;
-            const iconColor =
+            const tone =
               item.severity === "ok"
-                ? "text-emerald-600"
+                ? "text-system-green"
                 : item.severity === "warn"
-                ? "text-amber-500"
-                : "text-rose-600";
-            const borderColor =
-              item.severity === "ok"
-                ? "border-chrome-200 bg-white"
-                : item.severity === "warn"
-                ? "border-amber-200 bg-amber-50/40"
-                : "border-rose-200 bg-rose-50/40";
+                ? "text-system-amber"
+                : "text-system-red";
+            const isOk = item.severity === "ok";
+            const hasDetail = Boolean(item.detail);
+            const isExpanded = expandedIds[item.id] ?? !isOk;
+            const toggleDetail = () => {
+              if (!hasDetail) return;
+              setExpandedIds((prev) => ({ ...prev, [item.id]: !isExpanded }));
+            };
 
             return (
-              <div
-                key={item.id}
-                className={`flex flex-wrap items-start justify-between gap-4 rounded-2xl border p-4 shadow-card ${borderColor}`}
-              >
-                <div className="flex items-start gap-3">
-                  <Icon
-                    className={`mt-0.5 h-5 w-5 shrink-0 ${iconColor}`}
-                    strokeWidth={1.75}
-                  />
-                  <div>
-                    <div className="text-sm font-semibold text-ink-900">
-                      {item.title}
-                    </div>
-                    <div className="mt-0.5 text-xs text-ink-700">
-                      {item.summary}
-                    </div>
-                    {item.detail && (
-                      <div className="mt-1.5 whitespace-pre-wrap rounded-lg bg-chrome-100/80 px-2.5 py-1.5 font-mono text-[11px] text-ink-500">
-                        {item.detail}
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {item.fix_action && (
+              <div key={item.id} className="px-3.5 py-2.5">
+                <div className="flex items-center gap-2.5">
                   <button
                     type="button"
-                    disabled={fixingId === item.id}
-                    onClick={() => handleFix(item.id, item.fix_action!)}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-brand-200 bg-brand-50 px-3 py-1.5 text-xs font-semibold text-brand-700 transition hover:bg-brand-100 disabled:opacity-50"
+                    disabled={!hasDetail}
+                    onClick={toggleDetail}
+                    aria-expanded={hasDetail ? isExpanded : undefined}
+                    className={`flex min-w-0 flex-1 items-center gap-2.5 text-left ${
+                      hasDetail ? "cursor-pointer" : "cursor-default"
+                    }`}
                   >
-                    <Wrench className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    {fixingId === item.id
-                      ? "修复中..."
-                      : item.fix_label ?? "一键修复"}
+                    <Icon className={`h-4 w-4 shrink-0 ${tone}`} strokeWidth={2} />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-body text-ink-900">
+                        {item.title}
+                      </span>
+                      {item.summary && (
+                        <span className="block truncate text-caption text-ink-500 tabular-nums">
+                          {item.summary}
+                        </span>
+                      )}
+                    </span>
+                    {hasDetail && (
+                      <ChevronRight
+                        className={`h-3.5 w-3.5 shrink-0 text-ink-400 transition-transform ${
+                          isExpanded ? "rotate-90" : ""
+                        }`}
+                        strokeWidth={2}
+                      />
+                    )}
                   </button>
+                  {item.fix_action && (
+                    <SpringButton
+                      variant="secondary"
+                      size="sm"
+                      disabled={fixingId === item.id}
+                      onClick={() => handleFix(item.id, item.fix_action!)}
+                    >
+                      {fixingId === item.id ? "修复中" : item.fix_label ?? "修复"}
+                    </SpringButton>
+                  )}
+                </div>
+                {isExpanded && item.detail && (
+                  <pre className="mt-2 whitespace-pre-wrap rounded-control bg-chrome-100 p-2 font-mono text-caption text-ink-500">
+                    {item.detail}
+                  </pre>
                 )}
               </div>
             );
           })}
-        </div>
+        </InsetGroup>
       )}
     </div>
   );

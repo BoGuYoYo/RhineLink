@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, Monitor, Play, Sparkles } from "lucide-react";
+import { ArrowLeft, Play, Sparkles } from "lucide-react";
 import {
   api,
   type DisplayInfo,
@@ -11,6 +11,36 @@ import {
   type VideoCodec,
 } from "@/api/tauri";
 import { useAppStore } from "@/stores/appStore";
+import {
+  InsetGroup,
+  PageHeader,
+  SegmentedControl,
+  SettingRow,
+  SpringButton,
+  Switch,
+  type SegmentOption,
+} from "@/components/ui";
+
+const DISPLAY_MODES: ReadonlyArray<SegmentOption<DisplayMode>> = [
+  { value: "borderless", label: "无边框" },
+  { value: "fullscreen", label: "全屏" },
+  { value: "windowed", label: "窗口" },
+];
+
+const RESOLUTIONS = [
+  { value: "native", label: "原生" },
+  { value: "1280x720", label: "720p" },
+  { value: "1920x1080", label: "1080p" },
+  { value: "2560x1440", label: "2K" },
+  { value: "3840x2160", label: "4K" },
+];
+
+const CODECS: ReadonlyArray<SegmentOption<VideoCodec>> = [
+  { value: "HEVC", label: "HEVC" },
+  { value: "H.264", label: "H.264" },
+  { value: "AV1", label: "AV1" },
+  { value: "auto", label: "自动" },
+];
 
 export function Connect() {
   const { ip } = useParams();
@@ -20,21 +50,19 @@ export function Connect() {
 
   const hostIp = decodeURIComponent(ip ?? "");
   const statePeer = (location.state as { peer?: TsPeer } | null)?.peer;
-  const peer =
-    statePeer ?? tailscale?.peers.find((p) => p.ip4 === hostIp) ?? null;
+  const peer = statePeer ?? tailscale?.peers.find((p) => p.ip4 === hostIp) ?? null;
   const hostName = peer?.hostname ?? hostIp;
 
   const profiles = config?.profile ?? [];
   const [selectedId, setSelectedId] = useState(
     config?.client.default_profile ?? "office"
   );
-  const selectedProfile =
-    profiles.find((p) => p.id === selectedId) ?? profiles[0];
+  const selectedProfile = profiles.find((p) => p.id === selectedId) ?? profiles[0];
 
   const [pingRes, setPingRes] = useState<PingResult | null>(null);
   const [rec, setRec] = useState<ProfileRecommendation | null>(null);
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
-  const [selectedDisplay, setSelectedDisplay] = useState<string>("");
+  const [selectedDisplay, setSelectedDisplay] = useState("");
 
   const [resolution, setResolution] = useState("native");
   const [fps, setFps] = useState(60);
@@ -91,10 +119,7 @@ export function Connect() {
       try {
         await api.selectRemoteDisplay(hostIp, selectedDisplay);
       } catch (err) {
-        pushToast(
-          "warn",
-          `切换远程显示器未生效（将继续连接）: ${String(err)}`
-        );
+        pushToast("warn", `切换显示器未生效: ${String(err)}`);
       }
     }
     const ok = await connect({
@@ -112,248 +137,169 @@ export function Connect() {
         performance_overlay: perfOverlay,
       },
     });
-    if (ok) {
-      navigate("/");
-    }
+    if (ok) navigate("/");
   };
 
   return (
-    <div className="mx-auto max-w-4xl space-y-6">
+    <div className="mx-auto max-w-[720px] space-y-5">
       <div className="flex items-center gap-3">
         <button
           type="button"
           onClick={() => navigate("/")}
-          aria-label="返回设备详情"
-          className="rounded-xl border border-chrome-200 bg-chrome-50 p-2 text-ink-700 transition hover:border-brand-500 hover:bg-white hover:text-brand-600"
+          aria-label="返回"
+          className="press flex h-8 w-8 items-center justify-center rounded-control text-ink-500 hover:bg-black/[0.05] hover:text-ink-900"
         >
-          <ArrowLeft className="h-4 w-4" strokeWidth={1.75} />
+          <ArrowLeft className="h-4 w-4" strokeWidth={2} />
         </button>
-        <div>
-          <h1 className="text-[20px] font-bold tracking-tight text-ink-900">
-            高级连接配置 · {hostName}
-          </h1>
-          <div className="font-mono text-xs text-ink-500">{hostIp}</div>
+        <div className="min-w-0">
+          <PageHeader title={hostName} className="mb-0" />
+          <p className="mt-0.5 font-mono text-caption text-ink-400 tabular-nums">{hostIp}</p>
         </div>
       </div>
 
-      {/* Link quality recommendation */}
       {rec && (
-        <div
-          className={`flex flex-wrap items-center justify-between gap-4 rounded-2xl border px-4 py-3 text-xs ${
-            rec.game_ready
-              ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-              : "border-amber-200 bg-amber-50 text-amber-800"
-          }`}
-        >
-          <div className="flex items-center gap-2">
-            <Sparkles className="h-4 w-4 shrink-0" strokeWidth={1.75} />
-            <span>{rec.reason}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setSelectedId(rec.profile_id)}
-            className="shrink-0 rounded-lg border border-current bg-white/70 px-3 py-1 font-semibold transition hover:bg-white"
-          >
-            套用推荐预设
-          </button>
+        <div className="flex flex-wrap items-center gap-3 rounded-group bg-brand-50 px-4 py-3">
+          <Sparkles className="h-4 w-4 shrink-0 text-brand-600" strokeWidth={2} />
+          <span className="min-w-0 flex-1 text-body text-brand-700">{rec.reason}</span>
+          <SpringButton variant="secondary" size="sm" onClick={() => setSelectedId(rec.profile_id)}>
+            套用
+          </SpringButton>
         </div>
       )}
 
-      {/* Profile Picker */}
-      <div>
-        <div className="mb-2.5 text-xs font-semibold text-ink-700">
-          1. 选择场景预设
-        </div>
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          {profiles.map((p) => {
-            const active = p.id === selectedId;
-            return (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => setSelectedId(p.id)}
-                className={`rounded-2xl border p-4 text-left transition ${
-                  active
-                    ? "border-brand-500 bg-brand-50/60 shadow-card"
-                    : "border-chrome-200 bg-white hover:border-chrome-300"
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-ink-900">
+      {profiles.length > 0 && (
+        <section className="space-y-2">
+          <h3 className="px-3 text-caption font-medium uppercase tracking-[0.04em] text-ink-500">
+            场景预设
+          </h3>
+          {profiles.length <= 4 ? (
+            <SegmentedControl
+              options={profiles.map((p) => ({ value: p.id, label: p.name }))}
+              value={selectedId}
+              onChange={setSelectedId}
+              className="w-full"
+              ariaLabel="场景预设"
+            />
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {profiles.map((p) => {
+                const active = p.id === selectedId;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setSelectedId(p.id)}
+                    className={`press h-8 rounded-control px-3 text-body font-medium ${
+                      active
+                        ? "bg-white text-ink-900 shadow-control"
+                        : "bg-chrome-200/70 text-ink-500 hover:text-ink-900"
+                    }`}
+                  >
                     {p.name}
-                  </span>
-                  <span className="font-mono text-[11px] font-medium text-brand-600">
-                    {p.fps}fps · {Math.round(p.bitrate_kbps / 1000)}M
-                  </span>
-                </div>
-                <p className="mt-1.5 text-xs leading-relaxed text-ink-500">
-                  {p.description || p.host_app}
-                </p>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Overrides panel */}
-      <div className="rounded-2xl border border-chrome-200 bg-white p-5 shadow-card">
-        <div className="mb-4 text-xs font-semibold text-ink-700">
-          2. 本次连接参数微调（不修改永久预设）
-        </div>
-
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          <div>
-            <label className="mb-1 block text-xs font-medium text-ink-700">
-              分辨率
-            </label>
-            <select
-              value={resolution}
-              onChange={(e) => setResolution(e.target.value)}
-              className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 text-xs text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
-            >
-              <option value="native">跟随本机原生分辨率 (native)</option>
-              <option value="1280x720">1280 × 720 (720p)</option>
-              <option value="1920x1080">1920 × 1080 (1080p)</option>
-              <option value="2560x1440">2560 × 1440 (2K)</option>
-              <option value="3840x2160">3840 × 2160 (4K)</option>
-            </select>
-          </div>
-
-          <div>
-            <label className="mb-1 block text-xs font-medium text-ink-700">
-              目标帧率:{" "}
-              <span className="font-mono font-semibold text-brand-600">
-                {fps} FPS
-              </span>
-            </label>
-            <input
-              type="range"
-              min={30}
-              max={144}
-              step={15}
-              value={fps}
-              onChange={(e) => setFps(Number(e.target.value))}
-              className="mt-1.5 w-full accent-brand-600"
-            />
-          </div>
-
-          <div>
-            <label className="mb-1 block text-xs font-medium text-ink-700">
-              视频码率:{" "}
-              <span className="font-mono font-semibold text-brand-600">
-                {bitrateMbps} Mbps
-              </span>
-            </label>
-            <input
-              type="range"
-              min={4}
-              max={150}
-              step={2}
-              value={bitrateMbps}
-              onChange={(e) => setBitrateMbps(Number(e.target.value))}
-              className="mt-1.5 w-full accent-brand-600"
-            />
-          </div>
-
-          <div>
-            <label className="mb-1 block text-xs font-medium text-ink-700">
-              视频编码器
-            </label>
-            <select
-              value={codec}
-              onChange={(e) => setCodec(e.target.value as VideoCodec)}
-              className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 text-xs text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
-            >
-              <option value="HEVC">HEVC (H.265 · 主流硬件编码推荐)</option>
-              <option value="H.264">H.264 (最高兼容性)</option>
-              <option value="AV1">AV1 (新一代硬件编码)</option>
-              <option value="auto">自动协商 (auto)</option>
-            </select>
-          </div>
-
-          <div>
-            <label className="mb-1 block text-xs font-medium text-ink-700">
-              显示模式
-            </label>
-            <select
-              value={displayMode}
-              onChange={(e) => setDisplayMode(e.target.value as DisplayMode)}
-              className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 text-xs text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
-            >
-              <option value="borderless">无边框窗口 (办公切屏快)</option>
-              <option value="fullscreen">独占全屏 (游戏最低延迟)</option>
-              <option value="windowed">普通窗口</option>
-            </select>
-          </div>
-
-          {displays.length > 0 && (
-            <div>
-              <label className="mb-1 flex items-center gap-1.5 text-xs font-medium text-ink-700">
-                <Monitor className="h-3.5 w-3.5" strokeWidth={1.75} />
-                被控端串流显示器
-              </label>
-              <select
-                value={selectedDisplay}
-                onChange={(e) => setSelectedDisplay(e.target.value)}
-                className="w-full rounded-xl border border-chrome-300 bg-chrome-50 px-3 py-2 text-xs text-ink-900 focus:border-brand-500 focus:bg-white focus:outline-none"
-              >
-                <option value="">保持被控端当前配置</option>
-                {displays.map((d) => (
-                  <option key={d.device_name} value={d.device_name}>
-                    {d.device_name} ({d.width}×{d.height}@{d.refresh_hz}Hz
-                    {d.is_virtual ? " · 虚拟屏" : ""})
-                  </option>
-                ))}
-              </select>
+                  </button>
+                );
+              })}
             </div>
           )}
-        </div>
+        </section>
+      )}
 
-        <div className="mt-4 flex flex-wrap gap-5 border-t border-chrome-200 pt-4 text-xs text-ink-700">
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={yuv444}
-              onChange={(e) => setYuv444(e.target.checked)}
-              className="accent-brand-600"
-            />
-            YUV 4:4:4 文字清晰模式
-          </label>
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={perfOverlay}
-              onChange={(e) => setPerfOverlay(e.target.checked)}
-              className="accent-brand-600"
-            />
-            显示 Moonlight 性能浮层 (Ctrl+Alt+Shift+S)
-          </label>
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={autoPair}
-              onChange={(e) => setAutoPair(e.target.checked)}
-              className="accent-brand-600"
-            />
-            未配对时自动通过 Agent 转发 PIN
-          </label>
-        </div>
-      </div>
+      <InsetGroup title="本次连接">
+        <SettingRow label="分辨率">
+          <select
+            value={resolution}
+            onChange={(e) => setResolution(e.target.value)}
+            className="h-8 rounded-control bg-chrome-100 px-2 text-body text-ink-900 focus:bg-white"
+          >
+            {RESOLUTIONS.map((r) => (
+              <option key={r.value} value={r.value}>
+                {r.label}
+              </option>
+            ))}
+          </select>
+        </SettingRow>
 
-      <div className="flex items-center justify-between">
-        <div className="font-mono text-xs text-ink-500">
-          {pingRes?.latency_ms != null
-            ? `最近测速延迟: ${pingRes.latency_ms}ms`
-            : "准备就绪"}
-        </div>
-        <button
-          type="button"
-          onClick={handleLaunch}
-          className="inline-flex items-center gap-2 rounded-xl bg-brand-600 px-6 py-2.5 text-sm font-semibold text-white shadow-hero transition hover:bg-brand-700"
-        >
-          <Play className="h-4 w-4 fill-white" strokeWidth={1.75} />
-          立即启动串流
-        </button>
+        <SettingRow label="帧率" hint={`${fps} FPS`}>
+          <input
+            type="range"
+            min={30}
+            max={144}
+            step={15}
+            value={fps}
+            onChange={(e) => setFps(Number(e.target.value))}
+            className="w-36 accent-brand-600"
+          />
+        </SettingRow>
+
+        <SettingRow label="码率" hint={`${bitrateMbps} Mbps`}>
+          <input
+            type="range"
+            min={4}
+            max={150}
+            step={2}
+            value={bitrateMbps}
+            onChange={(e) => setBitrateMbps(Number(e.target.value))}
+            className="w-36 accent-brand-600"
+          />
+        </SettingRow>
+
+        <SettingRow label="编码器">
+          <SegmentedControl
+            options={CODECS}
+            value={codec}
+            onChange={setCodec}
+            size="sm"
+            ariaLabel="编码器"
+          />
+        </SettingRow>
+
+        <SettingRow label="显示模式">
+          <SegmentedControl
+            options={DISPLAY_MODES}
+            value={displayMode}
+            onChange={setDisplayMode}
+            size="sm"
+            ariaLabel="显示模式"
+          />
+        </SettingRow>
+
+        {displays.length > 0 && (
+          <SettingRow label="串流显示器">
+            <select
+              value={selectedDisplay}
+              onChange={(e) => setSelectedDisplay(e.target.value)}
+              className="h-8 max-w-[200px] rounded-control bg-chrome-100 px-2 text-body text-ink-900 focus:bg-white"
+            >
+              <option value="">保持当前</option>
+              {displays.map((d) => (
+                <option key={d.device_name} value={d.device_name}>
+                  {d.width}×{d.height}@{d.refresh_hz}
+                  {d.is_virtual ? " · 虚拟" : ""}
+                </option>
+              ))}
+            </select>
+          </SettingRow>
+        )}
+
+        <SettingRow label="文字清晰" hint="YUV 4:4:4">
+          <Switch checked={yuv444} onChange={setYuv444} />
+        </SettingRow>
+        <SettingRow label="性能浮层">
+          <Switch checked={perfOverlay} onChange={setPerfOverlay} />
+        </SettingRow>
+        <SettingRow label="自动配对">
+          <Switch checked={autoPair} onChange={setAutoPair} />
+        </SettingRow>
+      </InsetGroup>
+
+      <div className="flex items-center justify-between pt-1">
+        <span className="font-mono text-caption text-ink-400 tabular-nums">
+          {pingRes?.latency_ms != null ? `${pingRes.latency_ms}ms` : ""}
+        </span>
+        <SpringButton variant="primary" size="lg" onClick={handleLaunch}>
+          <Play className="h-4 w-4 fill-current" strokeWidth={2} />
+          启动串流
+        </SpringButton>
       </div>
     </div>
   );

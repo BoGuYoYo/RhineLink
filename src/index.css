@@ -3,23 +3,32 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    font: 100%/1.38 -apple-system, BlinkMacSystemFont, "SF Pro Text",
+      "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui,
+      sans-serif;
+    font-optical-sizing: auto;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
   html,
   body,
   #root {
     height: 100%;
     overflow: hidden;
-    background-color: #f4f6f9;
-    color: #1a2233;
+    background-color: #f5f5f7;
+    color: #1d1d1f;
   }
 
   * {
     scrollbar-width: thin;
-    scrollbar-color: #d2dbe7 transparent;
+    scrollbar-color: rgba(60, 60, 67, 0.24) transparent;
   }
 
   *::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
+    width: 8px;
+    height: 8px;
   }
 
   *::-webkit-scrollbar-track {
@@ -27,32 +36,154 @@
   }
 
   *::-webkit-scrollbar-thumb {
-    background-color: #d2dbe7;
+    background-color: rgba(60, 60, 67, 0.24);
     border-radius: 9999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
   }
 
   *::-webkit-scrollbar-thumb:hover {
-    background-color: #b4c2d4;
+    background-color: rgba(60, 60, 67, 0.4);
   }
 
   button:focus-visible,
+  a:focus-visible,
   input:focus-visible,
-  select:focus-visible {
-    outline: 2px solid #2563eb;
-    outline-offset: 1px;
+  select:focus-visible,
+  [role="switch"]:focus-visible {
+    outline: 2px solid #007aff;
+    outline-offset: 2px;
+  }
+
+  /* 修正 Windows Chromium 下原生 select 文本略偏上的基线问题 */
+  select {
+    line-height: 1.25;
+    padding-top: 0;
+    padding-bottom: 0;
   }
 }
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
+@layer components {
+  /* ── 材质：半透明毛玻璃 ────────────────────────────────
+     重量编码层级：侧栏用较厚材质，悬浮控件用较轻材质。
+     绝不在一个浅色毛玻璃上再叠另一个浅色毛玻璃。 */
+
+  .material-sidebar {
+    background-color: rgba(245, 245, 247, 0.82);
+    backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+  }
+
+  .material-popover {
+    background-color: rgba(255, 255, 255, 0.74);
+    backdrop-filter: blur(30px) saturate(190%);
+    -webkit-backdrop-filter: blur(30px) saturate(190%);
+    border: 0.5px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08), 0 12px 32px rgba(0, 0, 0, 0.14);
+  }
+
+  .material-island {
+    background-color: rgba(255, 255, 255, 0.78);
+    backdrop-filter: blur(28px) saturate(190%);
+    -webkit-backdrop-filter: blur(28px) saturate(190%);
+    border: 0.5px solid rgba(255, 255, 255, 0.6);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), 0 8px 24px rgba(0, 0, 0, 0.12);
+  }
+
+  /* ── 排版 ─────────────────────────────────────────── */
+
+  .text-display {
+    font-size: 28px;
+    line-height: 1.12;
+    letter-spacing: -0.028em;
+    font-weight: 700;
+  }
+
+  .text-title {
+    font-size: 22px;
+    line-height: 1.18;
+    letter-spacing: -0.02em;
+    font-weight: 600;
+  }
+
+  .text-heading {
+    font-size: 17px;
+    line-height: 1.29;
+    letter-spacing: -0.014em;
+    font-weight: 600;
+  }
+
+  /* 所有数值（延迟/帧率/码率/百分比/IP）强制等宽数字，滚动时不抖动 */
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+  }
+
+  /* ── 按下即响应 ─────────────────────────────────────
+     反馈发生在 pointer-down，不等松手。 */
+  .press {
+    transition: transform 90ms cubic-bezier(0.32, 0.72, 0, 1),
+      background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+  }
+  .press:active {
+    transform: scale(0.97);
+  }
+
+  /* ── macOS Inset Grouped List ──────────────────────── */
+  .inset-group {
+    @apply rounded-group bg-white;
+    box-shadow: 0 0.5px 1px rgba(0, 0, 0, 0.06), 0 1px 3px rgba(0, 0, 0, 0.04);
+  }
+
+  .inset-group > * + * {
+    border-top: 1px solid rgba(60, 60, 67, 0.09);
+  }
 }
 
+/* ── 无障碍：三路独立适配 ─────────────────────────────── */
+
+/* 1. 减少动态效果：位移弹簧 → 交叉淡入 */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    transition-duration: 120ms !important;
+    scroll-behavior: auto !important;
+  }
+  .press:active {
+    transform: none;
+  }
+}
+
+/* 2. 减少透明度：毛玻璃 → 实色 */
+@media (prefers-reduced-transparency: reduce) {
+  .material-sidebar {
+    background-color: #f5f5f7;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .material-popover,
+  .material-island {
+    background-color: #ffffff;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+/* 3. 增强对比度：加强边界线 */
+@media (prefers-contrast: more) {
+  .material-sidebar,
+  .material-popover,
+  .material-island,
+  .inset-group {
+    background-color: #ffffff;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1px solid #3a3a3c;
+  }
+  .inset-group > * + * {
+    border-top-color: rgba(60, 60, 67, 0.4);
   }
 }

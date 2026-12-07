@@ -1,6 +1,6 @@
 [package]
 name = "rhinelink"
-version = "0.1.1"
+version = "0.2.0"
 description = "RhineLink - Office & Gaming Remote Streaming Orchestrator (Tailscale + Sunshine + Moonlight)"
 authors = ["RhineLink"]
 edition = "2021"
