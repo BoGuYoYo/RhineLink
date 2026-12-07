@@ -376,6 +376,8 @@ pub fn restore_display_backup() -> AppResult<bool> {
         }
     };
 
+    let mut restored = true;
+
     if let (Some(dev), Some(w), Some(h), Some(hz)) = (
         backup.device_name.as_deref(),
         backup.width,
@@ -384,15 +386,25 @@ pub fn restore_display_backup() -> AppResult<bool> {
     ) {
         if let Err(e) = apply_display_mode_raw(dev, w, h, hz) {
             tracing::warn!("恢复原显示模式失败: {e}");
+            restored = false;
         }
     }
-    if let Some(guid) = backup.previous_power_scheme {
-        if let Err(e) = restore_power_scheme(&guid) {
+    if let Some(guid) = backup.previous_power_scheme.as_deref() {
+        if let Err(e) = restore_power_scheme(guid) {
             tracing::warn!("恢复原电源计划失败: {e}");
+            restored = false;
         }
     }
-    let _ = set_keep_awake(false);
-    let _ = fs::remove_file(&path);
+    if let Err(e) = set_keep_awake(false) {
+        tracing::warn!("关闭防休眠失败: {e}");
+        restored = false;
+    }
+
+    if !restored {
+        return Ok(false);
+    }
+
+    fs::remove_file(&path)?;
     Ok(true)
 }
 

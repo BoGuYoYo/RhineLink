@@ -488,14 +488,22 @@ export function Devices() {
     if (!wolModal) return;
     try {
       if (config) {
+        const existing = config.devices.find(
+          (d) => d.ts_ip === wolModal.ts_ip
+        );
         const nextDevices = [
           {
+            ...(existing ?? {
+              name: wolModal.name,
+              ts_ip: wolModal.ts_ip,
+              last_profile: "office",
+              last_connected_at: null,
+            }),
             name: wolModal.name,
             ts_ip: wolModal.ts_ip,
             mac: wolModal.mac.trim(),
             wol_relay: wolModal.wol_relay.trim(),
-            last_profile: "office",
-            last_connected_at: null,
+            manual: existing?.manual ?? false,
           },
           ...config.devices.filter((d) => d.ts_ip !== wolModal.ts_ip),
         ];

@@ -223,7 +223,23 @@ fn detect_tool(
     let managed_exe = find_managed_executable(component);
     let bundled_exe = find_bundled_executable(component);
 
-    // 1. 用户手动配置路径（校验文件名匹配后才采纳，防止配置注入执行任意程序）
+    // 1. Sunshine 特殊防脑裂策略：若系统已安装 SunshineService 服务版，优先绑定到系统服务版实例，
+    //    避免 47990 端口由系统服务监听而 RhineLink 却去读写内嵌便携版目录造成 TLS 证书与配置不匹配。
+    if matches!(component, RuntimeComponent::Sunshine) {
+        if let Some(svc_exe) = query_sunshine_service_exe() {
+            return ToolInfo {
+                name: name.to_string(),
+                found: true,
+                managed: false,
+                path: Some(svc_exe.to_string_lossy().to_string()),
+                source: PathSource::Registry,
+                winget_id: winget_id.to_string(),
+                download_url: download_url.to_string(),
+            };
+        }
+    }
+
+    // 2. 用户手动配置路径（校验文件名匹配后才采纳，防止配置注入执行任意程序）
     if !configured.trim().is_empty() {
         if let Ok(valid_path) = validate_configured_tool_path(configured, exe_name) {
             let cmp_cfg = normalize_path_for_cmp(Path::new(&valid_path));
@@ -247,22 +263,6 @@ fn detect_tool(
                 } else {
                     PathSource::Configured
                 },
-                winget_id: winget_id.to_string(),
-                download_url: download_url.to_string(),
-            };
-        }
-    }
-
-    // 2. Sunshine 特殊防脑裂策略：若系统已安装 SunshineService 服务版，优先绑定到系统服务版实例，
-    //    避免 47990 端口由系统服务监听而 RhineLink 却去读写内嵌便携版目录造成 TLS 证书与配置不匹配。
-    if matches!(component, RuntimeComponent::Sunshine) {
-        if let Some(svc_exe) = query_sunshine_service_exe() {
-            return ToolInfo {
-                name: name.to_string(),
-                found: true,
-                managed: false,
-                path: Some(svc_exe.to_string_lossy().to_string()),
-                source: PathSource::Registry,
                 winget_id: winget_id.to_string(),
                 download_url: download_url.to_string(),
             };

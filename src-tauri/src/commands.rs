@@ -86,7 +86,7 @@ pub fn get_config(state: State<'_, AppRuntimeState>) -> AppResult<AppConfig> {
 }
 
 #[tauri::command]
-pub fn update_config(
+pub async fn update_config(
     state: State<'_, AppRuntimeState>,
     mut new_config: AppConfig,
 ) -> AppResult<AppConfig> {
@@ -141,11 +141,36 @@ pub fn update_config(
         p.validate()?;
     }
 
+    let (old_mode, old_host_enabled, old_agent_port) = {
+        let cfg = state.config.read().unwrap_or_else(|e| e.into_inner());
+        (cfg.network_mode, cfg.host.enabled, cfg.host.agent_port)
+    };
+
+    let should_start_or_rebind = new_config.host.enabled
+        && (!old_host_enabled
+            || old_mode != new_config.network_mode
+            || old_agent_port != new_config.host.agent_port
+            || !state.agent_server.is_running());
+
+    let should_stop = !new_config.host.enabled && old_host_enabled;
+
     // 持写锁并保留服务端管理的 trusted_clients（互信仅通过专用命令变更），先落盘再提交内存态
-    let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
-    new_config.trusted_clients = cfg.trusted_clients.clone();
-    save_config(&new_config)?;
-    *cfg = new_config.clone();
+    {
+        let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
+        new_config.trusted_clients = cfg.trusted_clients.clone();
+        save_config(&new_config)?;
+        *cfg = new_config.clone();
+    }
+
+    if should_stop {
+        state.agent_server.stop().await;
+    } else if should_start_or_rebind {
+        state
+            .agent_server
+            .start(state.agent_state.clone())
+            .await?;
+    }
+
     Ok(new_config)
 }
 
