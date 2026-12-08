@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LatencyBadge } from "@/components/LatencyBadge";
 import { cn } from "@/components/ui";
 import { Sidebar } from "@/components/Sidebar";
+import { WindowTitleBar } from "@/components/WindowTitleBar";
 import { Devices } from "@/pages/Devices";
 import { Diagnostics } from "@/pages/Diagnostics";
 import { Network } from "@/pages/Network";
@@ -473,5 +474,13 @@ describe("Light Desktop Workspace (Sidebar + Devices Hero)", () => {
     expect(merged).toContain("text-body");
     expect(cn("mb-5 flex", "mb-0")).toBe("flex mb-0");
     expect(cn("text-brand-600", "text-system-red")).toBe("text-system-red");
+  });
+
+  it("renders frameless WindowTitleBar drag region and controls safely outside Tauri", () => {
+    const { container } = render(<WindowTitleBar />);
+    expect(container.querySelector("[data-tauri-drag-region]")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "最小化" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "最大化" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "隐藏到托盘" })).toBeInTheDocument();
   });
 });

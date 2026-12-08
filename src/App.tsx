@@ -15,6 +15,7 @@ import { SessionBar } from "@/components/SessionBar";
 import { SetupWizard } from "@/components/SetupWizard";
 import { Sidebar } from "@/components/Sidebar";
 import { TrustModal } from "@/components/TrustModal";
+import { WindowTitleBar } from "@/components/WindowTitleBar";
 import { Connect } from "@/pages/Connect";
 import { Devices } from "@/pages/Devices";
 import { Diagnostics } from "@/pages/Diagnostics";
@@ -88,9 +89,10 @@ function AppShell() {
     <div className="flex h-full bg-chrome-100 text-ink-900">
       <Sidebar />
 
-      {/* 主内容区：浅灰画布衬托白色分组卡片，无顶栏，释放垂直空间 */}
+      {/* 主内容区：浅灰画布衬托白色分组卡片，顶部无缝集成拖拽与窗口控制 */}
       <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-chrome-100">
-        <div className="min-h-0 flex-1 overflow-y-auto px-7 pb-16 pt-6">
+        <WindowTitleBar />
+        <div className="min-h-0 flex-1 overflow-y-auto px-7 pb-16 pt-2">
           <Routes>
             <Route path="/" element={<Devices />} />
             <Route path="/network" element={<Network />} />
@@ -108,8 +110,8 @@ function AppShell() {
       <SetupWizard />
       <TrustModal />
 
-      {/* Toast：右上角通知位（与底部 SessionBar 零碰撞），减少动态效果时仅淡入淡出 */}
-      <div className="pointer-events-none fixed right-5 top-4 z-40 flex w-80 flex-col gap-2">
+      {/* Toast：右上角通知位（位于窗口控制键下方，与底部 SessionBar 零碰撞） */}
+      <div className="pointer-events-none fixed right-5 top-11 z-40 flex w-80 flex-col gap-2">
         <AnimatePresence initial={false}>
           {toasts.map((t) => {
             const tone =

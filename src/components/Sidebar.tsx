@@ -137,8 +137,11 @@ export function Sidebar() {
 
   return (
     <aside className="material-sidebar flex w-[216px] shrink-0 select-none flex-col border-r border-black/[0.06] text-ink-700">
-      {/* 品牌 + 刷新：页面级操作已下沉到各页，此处只留全局刷新 */}
-      <div className="flex h-12 shrink-0 items-center justify-between px-3">
+      {/* 品牌 + 刷新：空白区支持拖拽窗口 */}
+      <div
+        data-tauri-drag-region
+        className="flex h-11 shrink-0 items-center justify-between px-3"
+      >
         <button
           type="button"
           onClick={() => navigate("/")}
@@ -149,6 +152,7 @@ export function Sidebar() {
             RhineLink
           </span>
         </button>
+        <div data-tauri-drag-region className="h-full flex-1" />
         <button
           type="button"
           onClick={() => refreshDevices()}
